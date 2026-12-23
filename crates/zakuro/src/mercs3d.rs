@@ -133,6 +133,8 @@ pub struct MercsSettings {
     pub button_icons: crate::mercs3d_icons::IconSet,
     /// the HUD's textures from the high-res pack, when it's there
     pub hires_hud: bool,
+    /// the size of the button prompts drawn over the game, times the game's own
+    pub prompt_scale: f32,
     /// the game's half pixel blur over each frame left out, it only softens and ghosts a picture drawn scaled
     /// (its dither for the 16 bit screen always is, see zakuro_gpu::raster::ImageCleanup)
     pub remove_blur: bool,
@@ -250,6 +252,7 @@ impl Default for MercsSettings {
             button_icons: crate::mercs3d_icons::IconSet::default(),
             mouse_keyboard: crate::mercs3d_mouse::MouseKeyboardSettings::default(),
             hires_hud: true,
+            prompt_scale: 1.0,
         }
     }
 }
@@ -1138,7 +1141,7 @@ impl Mercs {
             let Some(texture) = texture else { continue };
             // the icon square in the shape's box, a little larger than the game's shape, as the art has its own margin
             let rect = to_window(fill.rect);
-            let side = rect.width().max(rect.height()) * 1.15;
+            let side = rect.width().max(rect.height()) * 1.15 * self.settings.prompt_scale.clamp(0.25, 5.0);
             let [w, h] = texture.size().map(|n| n as f32);
             let fit = side / w.max(h);
             let size = Vec2::new(w * fit, h * fit);
@@ -1838,6 +1841,10 @@ impl Mercs {
                     })
                     .response
                     .on_hover_text("The buttons the game shows drawn as this controller's, following your bindings. Prompts like Break Free are your icons drawn over the game at the window's resolution; buttons in the game's text are in its textures (those need the 3D drawn on the GPU).");
+                ui.add_enabled_ui(self.settings.button_icons != crate::mercs3d_icons::IconSet::Original, |ui| {
+                    ui.add(egui::Slider::new(&mut self.settings.prompt_scale, 0.5..=3.0).max_decimals(2).text("prompt size"))
+                        .on_hover_text("The size of the button prompts (like Break Free) drawn over the game, times the game's own. Click the number to type a value.");
+                });
                 let hires_there = self.hires_dir.as_ref().is_some_and(|dir| dir.is_dir());
                 ui.add_enabled_ui(hires_there, |ui| {
                     ui.checkbox(&mut self.settings.hires_hud, "High-res HUD")

@@ -1577,9 +1577,9 @@ impl Prompts {
             return false;
         };
         // the top screen's buffer is the screen on its side: 240 across, 400 up; its y is the screen's x from the
-        // left, its x the screen's y from the bottom
+        // right, its x the screen's y from the bottom
         let (vx, vy, width, height) = viewport;
-        let xs = placed.iter().map(|p| p.y - vy);
+        let xs = placed.iter().map(|p| height - (p.y - vy));
         let ys = placed.iter().map(|p| width - (p.x - vx));
         let (left, right) = (xs.clone().fold(f32::MAX, f32::min), xs.fold(f32::MIN, f32::max));
         let (top, bottom) = (ys.clone().fold(f32::MAX, f32::min), ys.fold(f32::MIN, f32::max));
