@@ -1,11 +1,19 @@
 //! match replays: a state saved as the match starts, then every frame's input, played back from that state
 //!
 //! A replay is a folder in the data folder's mercs3d/replays:
-//! - start.state, the game as the match started (the frame after the screen first shows the match)
+//! - start.lean, the game as the match started (the frame after the screen first shows the match), w/o anything out of
+//!   the game's own files: it says where in them each piece is, and is put together from the player's own copy
+//!   (zakuro_core::state::lean). The first replays had a whole save state instead, start.state
 //! - inputs.txt, a line a frame: the frontend's input (buttons, sticks, touch, tilt) and mouse and keyboard play's
 //!   (actions held and pressed, the mouse's movement), b4 the Mercs remapping, so playing it back runs the same remap
 //! - settings-<frame>.toml, the Mercs settings from that frame on (they change how input turns into the game's)
+//! - checks.txt, how the match stood every second, for playback to tell when it isn't the same match any more
 //! - meta.toml, what the list shows
+//!
+//! It plays the same on any computer since the game's step is always the same length (mercs3d::set_sixty's `steady`).
+//! The first replays were recorded w/o that, so they play w/o it, and only right on the computer they're from.
+//!
+//! While one is watched the game has a copy of the save folder, or it would save its old records over the player's.
 //!
 //! A replay is kept when the match reaches the results screen (time up w/ a rank or all enemies down), dropped when
 //! the player dies or quits (the game asks to continue or goes back to the menus), restarts, or loads a state.
@@ -13,11 +21,14 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
 use zakuro_core::mercs3d::MatchInfo;
 use zakuro_core::services::hid::{InputState, PadState};
+use zakuro_core::state::lean::{self, GameFiles};
 
 use crate::mercs3d::MercsSettings;
 use crate::mercs3d_mouse::MkFrame;
@@ -26,6 +37,15 @@ use crate::mercs3d_mouse::MkFrame;
 const RESULTS_TAIL: u64 = 180;
 /// a state kept every this many frames while watching, to seek back w/o going from the start
 const KEYFRAME_EVERY: u64 = 1200;
+const LEAN_START: &str = "start.lean";
+const WHOLE_START: &str = "start.state";
+const CHECKS: &str = "checks.txt";
+/// frames between two checks, and how many wrong ones in a row are a drift: one alone can be a slow frame, looked at
+/// b4 the game was done w/ it
+const CHECK_EVERY: u64 = 60;
+const WRONG_CHECKS: u32 = 3;
+/// next to the replays folder, the save folder a watched replay plays w/
+const WATCHING_USER_DIR: &str = "replay-user";
 const RECORDING_PREFIX: &str = ".recording-";
 
 /// what the list shows of a replay
@@ -47,6 +67,8 @@ pub struct ReplayMeta {
     pub seconds: f32,
     /// the zakuro build that made it
     pub version: String,
+    /// recorded w/ every step the same length, not so for the first ones
+    pub steady: bool,
 }
 
 impl ReplayMeta {
@@ -146,14 +168,27 @@ impl Frame {
     }
 }
 
+/// how the match stands: its clocks, score and where the player is, to the last bit
+fn check(system: &mut zakuro_core::System) -> String {
+    let info = zakuro_core::mercs3d::match_info(system);
+    let place = zakuro_core::mercs3d::player_position(system);
+    match (info, place) {
+        (Some(info), Some([x, y, z])) => format!("{:?} {:?} {} {x:?} {y:?} {z:?}", info.elapsed, info.time_left, info.score),
+        _ => "-".into(),
+    }
+}
+
 /// a match being recorded
 pub struct Recording {
     dir: PathBuf,
     out: Option<BufWriter<File>>,
     frames: u64,
     settings: Option<MercsSettings>,
-    /// the start state, written on another thread
-    writing: Option<JoinHandle<std::io::Result<()>>>,
+    /// the start state, made lean and written on another thread
+    writing: Option<JoinHandle<Result<(), String>>>,
+    /// tells that thread the recording's dropped
+    dropped: Arc<AtomicBool>,
+    checks: String,
     /// how the match stood last
     pub info: MatchInfo,
     /// the frame the results screen showed at
@@ -162,14 +197,23 @@ pub struct Recording {
 }
 
 impl Recording {
-    fn start(root: &Path, state: Vec<u8>) -> std::io::Result<Recording> {
+    fn start(root: &Path, state: Vec<u8>, game: GameFiles) -> std::io::Result<Recording> {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
         let dir = root.join(format!("{RECORDING_PREFIX}{stamp}"));
         std::fs::create_dir_all(&dir)?;
         let out = BufWriter::new(File::create(dir.join("inputs.txt"))?);
-        let path = dir.join("start.state");
-        let writing = std::thread::spawn(move || std::fs::write(path, state));
-        Ok(Recording { dir, out: Some(out), frames: 0, settings: None, writing: Some(writing), info: MatchInfo::default(), results_at: None, kept: false })
+        let path = dir.join(LEAN_START);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stop = dropped.clone();
+        let writing = std::thread::spawn(move || {
+            let begun = std::time::Instant::now();
+            let (start, stats) = lean::lean(&state, &game, &stop)?;
+            // put together again to be sure, a replay that can't start is no use
+            lean::whole(&start, &game)?;
+            log::info!("replay: the start takes {} KB, {stats:?}, made in {:.1} s", start.len() / 1024, begun.elapsed().as_secs_f32());
+            std::fs::write(path, start).map_err(|error| error.to_string())
+        });
+        Ok(Recording { dir, out: Some(out), frames: 0, settings: None, writing: Some(writing), dropped, checks: String::new(), info: MatchInfo::default(), results_at: None, kept: false })
     }
 
     /// the input of the frame about to run, w/ the settings it runs under
@@ -196,8 +240,9 @@ impl Recording {
         out.flush().map_err(|e| e.to_string())?;
         drop(out);
         if let Some(writing) = self.writing.take() {
-            writing.join().map_err(|_| "the start state's writer failed".to_owned())?.map_err(|e| e.to_string())?;
+            writing.join().map_err(|_| "the start state's writer failed".to_owned())??;
         }
+        std::fs::write(self.dir.join(CHECKS), &self.checks).map_err(|e| e.to_string())?;
         let meta = ReplayMeta {
             name: String::new(),
             note: String::new(),
@@ -209,6 +254,7 @@ impl Recording {
             frames: self.frames,
             seconds: self.info.elapsed,
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            steady: true,
         };
         std::fs::write(self.dir.join("meta.toml"), toml::to_string(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let name = self.dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(RECORDING_PREFIX)).unwrap_or("replay").to_owned();
@@ -224,12 +270,39 @@ impl Drop for Recording {
     fn drop(&mut self) {
         if !self.kept {
             self.out = None;
-            if let Some(writing) = self.writing.take() {
-                let _ = writing.join();
-            }
+            // not waited for, it takes seconds; w/ the folder gone it has nowhere to write
+            self.dropped.store(true, Ordering::Relaxed);
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// the game's save and extra data, for a watched replay to play w/
+fn copy_saves(from: &Path, to: &Path, program_id: u64) -> std::io::Result<()> {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let to = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &to)?;
+            } else {
+                std::fs::copy(entry.path(), to)?;
+            }
+        }
+        Ok(())
+    }
+    match std::fs::remove_dir_all(to) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    std::fs::create_dir_all(to)?;
+    for part in [Path::new("savedata").join(format!("{program_id:016X}")), PathBuf::from("extdata")] {
+        if from.join(&part).is_dir() {
+            copy(&from.join(&part), &to.join(&part))?;
+        }
+    }
+    Ok(())
 }
 
 fn folder_size(dir: &Path) -> u64 {
@@ -245,6 +318,11 @@ pub struct ReplayEntry {
 }
 
 impl ReplayEntry {
+    /// one of the first replays, w/ a whole save state in it
+    pub fn whole(&self) -> bool {
+        !self.dir.join(LEAN_START).exists()
+    }
+
     pub fn save_meta(&self) -> Result<(), String> {
         let text = toml::to_string(&self.meta).map_err(|e| e.to_string())?;
         std::fs::write(self.dir.join("meta.toml"), text).map_err(|e| e.to_string())
@@ -277,13 +355,27 @@ pub struct Playback {
     keyframes: Vec<(u64, Vec<u8>)>,
     /// the game as it was b4 watching, and the player's own settings
     return_state: Vec<u8>,
+    /// the player's save folder, and the copy the replay plays w/
+    own_user_dir: PathBuf,
+    user_dir: PathBuf,
     pub own_settings: MercsSettings,
     told_end: bool,
+    checks: std::collections::HashMap<u64, String>,
+    wrong_checks: u32,
+    checked_at: u64,
+    /// the frame it was found to be another match than the one recorded
+    pub drifted: Option<u64>,
 }
 
 impl Playback {
     pub fn frames(&self) -> u64 {
         self.frames.len() as u64
+    }
+
+    /// has the game save where the player's saves are again
+    pub fn leave_user_dir(&self, system: &mut zakuro_core::System) {
+        system.services.fs.move_user_dir(&self.user_dir, &self.own_user_dir);
+        let _ = std::fs::remove_dir_all(&self.user_dir);
     }
 
     pub fn ended(&self) -> bool {
@@ -369,6 +461,11 @@ impl Replays {
         self.list = list;
     }
 
+    /// whether every step is to be the same length: always, but for the first replays, recorded w/o it
+    pub fn steady(&self) -> bool {
+        self.playback.as_ref().is_none_or(|playback| playback.entry.meta.steady)
+    }
+
     pub fn playing(&self) -> bool {
         self.playback.is_some()
     }
@@ -398,6 +495,18 @@ impl Replays {
     pub fn after_frame(&mut self, system: &mut zakuro_core::System, screen: zakuro_core::mercs3d::Screen, paused: bool) -> bool {
         use zakuro_core::mercs3d::Screen;
         if let Some(playback) = &mut self.playback {
+            if playback.at != playback.checked_at {
+                playback.checked_at = playback.at;
+                if let Some(recorded) = playback.checks.get(&playback.at) {
+                    let now = check(system);
+                    playback.wrong_checks = if now == *recorded { 0 } else { playback.wrong_checks + 1 };
+                    if playback.wrong_checks >= WRONG_CHECKS && playback.drifted.is_none() {
+                        let since = playback.at - u64::from(WRONG_CHECKS - 1) * CHECK_EVERY;
+                        log::warn!("replay: not the match recorded any more since frame {since}: {now} now, {recorded} then");
+                        playback.drifted = Some(since);
+                    }
+                }
+            }
             if playback.ended() && !playback.told_end && !playback.seeking() {
                 playback.told_end = true;
                 log::info!("replay: played to the end, {} frames: {:?} at {:?}", playback.at, zakuro_core::mercs3d::match_info(system), zakuro_core::mercs3d::player_position(system));
@@ -421,6 +530,10 @@ impl Replays {
         self.was_running = running;
 
         let Some(recording) = &mut self.recording else { return started };
+        if recording.frames > 0 && recording.frames % CHECK_EVERY == 0 {
+            let check = check(system);
+            recording.checks.push_str(&format!("{}: {check}\n", recording.frames));
+        }
         if running {
             if let Some(info) = info.clone() {
                 recording.info = MatchInfo { character: if info.character.is_empty() { recording.info.character.clone() } else { info.character }, ..info };
@@ -474,7 +587,8 @@ impl Replays {
                 return false;
             }
         };
-        match Recording::start(&root, state) {
+        let Some(game) = GameFiles::of(system) else { return false };
+        match Recording::start(&root, state, game) {
             Ok(recording) => {
                 log::info!("replay: recording the match");
                 self.recording = Some(recording);
@@ -498,12 +612,20 @@ impl Replays {
             if target < playback.at {
                 // back to the last state b4 the target, then forward from there
                 let (from, state) = playback.keyframes.iter().rev().find(|(at, _)| *at <= target).cloned().unwrap_or_else(|| playback.keyframes[0].clone());
-                if let Err(error) = system.load_state(&state) {
+                let loaded = system.load_state(&state);
+                // the first replays have the player's own save folder in their start
+                system.services.fs.move_user_dir(&playback.own_user_dir, &playback.user_dir);
+                if let Err(error) = loaded {
                     log::warn!("replay: could not go back, {error}");
                     playback.seek_to = None;
                     return Step::Live;
                 }
                 playback.at = from;
+                playback.checked_at = from;
+                playback.wrong_checks = 0;
+                if playback.drifted.is_some_and(|since| since > from) {
+                    playback.drifted = None;
+                }
                 return Step::Reloaded;
             }
             if target == playback.at {
@@ -530,7 +652,14 @@ impl Replays {
     /// starts watching a replay: the game as it is now is kept to come back to
     pub fn watch(&mut self, system: &mut zakuro_core::System, entry: &ReplayEntry, own_settings: &MercsSettings) -> Result<(), String> {
         let read = |name: &str| std::fs::read(entry.dir.join(name)).map_err(|e| format!("{name}: {e}"));
-        let start = read("start.state")?;
+        // the first replays were only for the computer they're from, the others can be anyone's
+        let shared = entry.dir.join(LEAN_START).exists();
+        let start = if shared {
+            let game = GameFiles::of(system).ok_or("the game's files can't be read")?;
+            lean::whole(&read(LEAN_START)?, &game)?
+        } else {
+            read(WHOLE_START)?
+        };
         let inputs = BufReader::new(File::open(entry.dir.join("inputs.txt")).map_err(|e| format!("inputs.txt: {e}"))?);
         let mut frames = Vec::new();
         for line in inputs.lines() {
@@ -551,8 +680,24 @@ impl Replays {
         if settings.first().is_none_or(|(from, _)| *from != 0) {
             settings.insert(0, (0, own_settings.clone()));
         }
+        let own_user_dir = system.services.fs.user_dir.clone();
+        let user_dir = self.root.as_ref().and_then(|root| root.parent()).ok_or("there's no replays folder")?.join(WATCHING_USER_DIR);
+        copy_saves(&own_user_dir, &user_dir, system.kernel.program_id).map_err(|error| format!("the save can't be copied: {error}"))?;
+        let checks = std::fs::read_to_string(entry.dir.join(CHECKS))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .filter_map(|(frame, check)| Some((frame.parse().ok()?, check.to_owned())))
+            .collect();
         let return_state = system.save_state()?;
-        system.load_state(&start)?;
+        system.services.fs.move_user_dir(&own_user_dir, &user_dir);
+        let loaded = if shared { system.load_shared_state(&start) } else { system.load_state(&start) };
+        // where the start didn't load, back to the player's own folder; the first replays name it themselves
+        let (from, to) = if loaded.is_ok() { (&own_user_dir, &user_dir) } else { (&user_dir, &own_user_dir) };
+        system.services.fs.move_user_dir(from, to);
+        loaded?;
+        // from the very first frame on
+        zakuro_core::mercs3d::set_sixty(system, settings[0].1.sixty, entry.meta.steady);
         self.recording = None;
         self.was_running = true;
         self.playback = Some(Playback {
@@ -565,8 +710,14 @@ impl Replays {
             seek_to: None,
             keyframes: vec![(0, start)],
             return_state,
+            own_user_dir,
+            user_dir,
             own_settings: own_settings.clone(),
             told_end: false,
+            checks,
+            wrong_checks: 0,
+            checked_at: 0,
+            drifted: None,
         });
         Ok(())
     }
@@ -574,6 +725,7 @@ impl Replays {
     /// back from watching: the game as it was, and the player's settings
     pub fn stop_watching(&mut self, system: &mut zakuro_core::System) -> Option<MercsSettings> {
         let playback = self.playback.take()?;
+        playback.leave_user_dir(system);
         if let Err(error) = system.load_state(&playback.return_state) {
             log::warn!("replay: could not go back to the game, {error}");
         }

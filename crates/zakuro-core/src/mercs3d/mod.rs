@@ -96,25 +96,49 @@ pub fn probe_state_managers(system: &mut crate::System) -> String {
 
 pub const S_MAIN: u32 = 0x008B_E7C0;
 
-/// sets the game's frame cap: 60 updates a second of half steps, or the original 30.
+/// an update at 60 a second, in the game's 30ths of a second. a frame of the 3DS's screen is 0.501411 of them: a bit less
+/// leaves the game a bit behind the clock all the time, so it never waits by the clock but only for the screen, and each
+/// update starts as a frame does, when the frontend hands over the input. any closer to it and updates start anywhere in
+/// a frame, some seeing an input a frame sooner than others
+const STEADY_STEP: f32 = 0.501;
+
+/// sets the game's frame rate: 60 updates a second of half steps, or the original 30.
 /// the baked 60 fps fixes look at the step, so they turn themselves off at 30.
-/// a cheat named like "60 fps" is kept in step so the two never fight.
-pub fn set_sixty(system: &mut crate::System, sixty: bool) {
+///
+/// The game measures how long each update took and moves everything by that, so two runs of the same match a few
+/// microseconds apart drift away from each other. `steady` has every update take the same step instead: sMain waits for
+/// at least mFps/mMaxFps, then clamps to mDeltaTimeLimite, and w/ both at the same the step's always that.
+/// a match starts only once a step was shorter than the limit (cMerceStageStartState waits for the loading to calm down),
+/// so mGlobalSpeed, applied after the clamp, takes a hundred thousandth off.
+///
+/// a cheat named like "60 fps" would fight this, it's off w/ `steady` and in step w/ `sixty` otherwise.
+pub fn set_sixty(system: &mut crate::System, sixty: bool, steady: bool) {
     for cheat in system.cheats.iter_mut() {
         let name = cheat.name.to_ascii_lowercase().replace(' ', "");
         if name.contains("60fps") {
-            cheat.enabled = sixty;
+            cheat.enabled = sixty && !steady;
         }
     }
     let mut mem = mem::Mem(system);
-    if let Some(main) = mem.ptr(S_MAIN) {
-        let max: f32 = if sixty { 60.0 } else { 30.0 };
-        if mem.f32(main + 0x2C) == Some(30.0) && mem.0.memory.is_writable(main + 0x30, 4) {
-            use zakuro_cpu::Bus;
-            mem.0.memory.write32(main + 0x30, max.to_bits());
-        }
+    let Some(main) = mem.ptr(S_MAIN) else { return };
+    if mem.f32(main + 0x2C) != Some(30.0) || !mem.0.memory.is_writable(main + 0x30, 0x3C) {
+        return;
+    }
+    let step = if sixty { STEADY_STEP } else { 2.0 * STEADY_STEP };
+    // rounded up, so the wait never ends below the limit
+    let max = if steady { 30.0 / (step + 0.000_001) } else if sixty { 60.0 } else { 30.0 };
+    let limit = if steady { step } else { 16.0 };
+    let speed = mem.f32(main + 0x68);
+    use zakuro_cpu::Bus;
+    mem.0.memory.write32(main + 0x30, max.to_bits());
+    mem.0.memory.write32(main + 0x64, limit.to_bits());
+    // left alone when the game slows itself down
+    if speed == Some(if steady { 1.0 } else { STEADY_SPEED }) {
+        mem.0.memory.write32(main + 0x68, if steady { STEADY_SPEED } else { 1f32 }.to_bits());
     }
 }
+
+const STEADY_SPEED: f32 = 0.99999;
 
 /// whether the game runs at 60 updates a second right now
 pub fn is_sixty(system: &mut crate::System) -> bool {

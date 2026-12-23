@@ -189,6 +189,12 @@ pub struct System {
     pub(crate) boot_clock: u64,
     /// cycle the next end of frame work is due at
     next_frame_boundary: u64,
+    /// lets a frame go on, up to twice its length, while the title still works at its end: one that's a bit too much for
+    /// the console then takes the same single refresh on every run, instead of missing one or not by a hair
+    /// for titles that don't go by the clock (see mercs3d::set_sixty)
+    pub finish_updates: bool,
+    /// how many frames went on
+    pub finished_late: u64,
     /// cycle the DSP finishes its next audio frame at
     next_audio_frame: u64,
     /// cycle the scheduler gets forced to run next
@@ -279,6 +285,8 @@ impl System {
             frames: 0,
             boot_clock,
             next_frame_boundary: CYCLES_PER_FRAME,
+            finish_updates: false,
+            finished_late: 0,
             next_audio_frame: CYCLES_PER_AUDIO_FRAME,
             next_preempt: PREEMPT_INTERVAL,
             profile: None,
@@ -332,13 +340,24 @@ impl System {
         cheats::run(self);
         // run up to the boundary step() would end the frame at and end it here once,
         // not again when the next frame's first step sees it passed
-        let deadline = self.next_frame_boundary;
-        while self.cpu.cycles < deadline {
-            match self.step(Some(deadline)) {
-                StepOutcome::Ran => {}
-                StepOutcome::Exited => return FrameOutcome::Exited,
-                StepOutcome::Faulted => return FrameOutcome::Faulted,
+        let mut deadline = self.next_frame_boundary;
+        let latest = deadline + if self.finish_updates { CYCLES_PER_FRAME } else { 0 };
+        loop {
+            while self.cpu.cycles < deadline {
+                match self.step(Some(deadline)) {
+                    StepOutcome::Ran => {}
+                    StepOutcome::Exited => return FrameOutcome::Exited,
+                    StepOutcome::Faulted => return FrameOutcome::Faulted,
+                }
             }
+            if deadline >= latest || !self.kernel.runnable() {
+                break;
+            }
+            if deadline == self.next_frame_boundary && latest - deadline == CYCLES_PER_FRAME {
+                self.finished_late += 1;
+            }
+            deadline = (deadline + CYCLES_PER_FRAME / 16).min(latest);
+            self.next_frame_boundary = deadline;
         }
         self.next_frame_boundary = self.cpu.cycles + CYCLES_PER_FRAME;
         self.end_frame();

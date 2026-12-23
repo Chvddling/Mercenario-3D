@@ -340,7 +340,7 @@ fn main() {
         if mercs_changes {
             if let Ok(sixty) = std::env::var("ZAKURO_MERCS_SIXTY") {
                 if frame % 30 == 0 {
-                    zakuro_core::mercs3d::set_sixty(&mut system, sixty == "1");
+                    zakuro_core::mercs3d::set_sixty(&mut system, sixty != "0", sixty != "old");
                 }
             }
             if std::env::var_os("ZAKURO_MERCS_GOD").is_some() {
@@ -359,7 +359,7 @@ fn main() {
         }
         if let Some(every) = mercs_every.filter(|every| frame % every == 0) {
             if let Ok(sixty) = std::env::var("ZAKURO_MERCS_SIXTY") {
-                zakuro_core::mercs3d::set_sixty(&mut system, sixty == "1");
+                zakuro_core::mercs3d::set_sixty(&mut system, sixty != "0", sixty != "old");
             }
             if let Some(choice) = std::env::var("ZAKURO_MERCS_CHOOSE").ok().and_then(|c| c.parse::<usize>().ok()) {
                 if let Some((_, _, points)) = zakuro_core::mercs3d::start_points(&mut system).filter(|(_, _, points)| points.iter().all(|p| !p.used)) {

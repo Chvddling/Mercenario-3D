@@ -224,7 +224,71 @@ impl Default for FsState {
     }
 }
 
+/// how a save state writes a path in the user dir, so it says nothing of this computer and works on another one
+const IN_USER_DIR: &str = "user:";
+
+fn out_of_user_dir(path: &std::path::Path, user_dir: &std::path::Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(user_dir).ok()?;
+    let parts: Vec<_> = rest.components().map(|part| part.as_os_str().to_string_lossy()).collect();
+    Some(PathBuf::from(format!("{IN_USER_DIR}{}", parts.join("/"))))
+}
+
+/// the path on this computer again, none for one leading out of the user dir
+fn into_user_dir(path: &std::path::Path, user_dir: &std::path::Path) -> Option<PathBuf> {
+    let rest = path.to_str()?.strip_prefix(IN_USER_DIR)?;
+    let mut out = user_dir.to_owned();
+    for part in rest.split('/').filter(|part| !part.is_empty()) {
+        let mut parts = std::path::Path::new(part).components();
+        match (parts.next(), parts.next()) {
+            (Some(std::path::Component::Normal(name)), None) => out.push(name),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 impl FsState {
+    /// every path on the host the open archives and files have, changed by `change`, or left when it gives none
+    fn change_paths(&mut self, change: impl Fn(&std::path::Path) -> Option<PathBuf>) {
+        for host in self.archives.values_mut().filter_map(|archive| archive.host.as_mut()) {
+            if let Some(path) = change(host.root()) {
+                *host = HostArchive::at(path);
+            }
+        }
+        for file in self.files.values_mut() {
+            if let FileBacking::Host(path) = &mut file.backing {
+                if let Some(new) = change(path) {
+                    *path = new;
+                }
+            }
+        }
+    }
+
+    /// paths as a save state has them
+    pub(crate) fn paths_for_state(&mut self) {
+        let user_dir = self.user_dir.clone();
+        self.change_paths(|path| out_of_user_dir(path, &user_dir));
+    }
+
+    /// and back
+    pub(crate) fn paths_from_state(&mut self) {
+        let user_dir = self.user_dir.clone();
+        self.change_paths(|path| into_user_dir(path, &user_dir));
+    }
+
+    /// whether what's open is all in the user dir, which a state from someone else must keep to
+    pub(crate) fn keeps_to_user_dir(&self) -> bool {
+        let inside = |path: &std::path::Path| path.starts_with(&self.user_dir) && !path.components().any(|part| part == std::path::Component::ParentDir);
+        self.archives.values().filter_map(|archive| archive.host.as_ref()).all(|host| inside(host.root()))
+            && self.files.values().all(|file| !matches!(&file.backing, FileBacking::Host(path) if !inside(path)))
+    }
+
+    /// has the writable archives live in another dir from now on, the open ones too
+    pub fn move_user_dir(&mut self, from: &std::path::Path, to: &std::path::Path) {
+        self.change_paths(|path| Some(to.join(path.strip_prefix(from).ok()?)));
+        self.user_dir = to.to_owned();
+    }
+
     fn add_archive(&mut self, archive: OpenArchive) -> u64 {
         self.next_archive += 1;
         let handle = self.next_archive;

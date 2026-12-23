@@ -54,6 +54,10 @@ impl HostArchive {
         HostArchive { root: root.into() }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// the running title's own save data
     pub fn save_data(base: &Path, program_id: u64) -> HostArchive {
         HostArchive::at(base.join("savedata").join(format!("{program_id:016X}")))

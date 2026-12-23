@@ -3,6 +3,7 @@
 //! a state is for the game it was saved from and the Zakuro version that saved it
 
 pub(crate) mod arrays;
+pub mod lean;
 
 use std::sync::Arc;
 
@@ -93,6 +94,13 @@ impl System {
         // what the host GPU drew comes down first, so memory holds all of it
         let linear_base = self.kernel.linear_base;
         self.gpu.write_back_all(&mut GuestMemory { memory: &mut self.memory, linear_base, writes: 0 });
+        self.services.fs.paths_for_state();
+        let state = self.write_state();
+        self.services.fs.paths_from_state();
+        state
+    }
+
+    fn write_state(&self) -> Result<Vec<u8>, String> {
         let (images, layers) = images(self);
         let mut files = Vec::with_capacity(self.services.fs.files.len());
         for (&handle, file) in &self.services.fs.files {
@@ -148,6 +156,15 @@ impl System {
 
     /// puts the console back like a save state had it, nothing changes when the state isn't one this game and this Zakuro can take
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.read_state(bytes, false)
+    }
+
+    /// same for a state from someone else, which may not have files open outside the user dir
+    pub fn load_shared_state(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.read_state(bytes, true)
+    }
+
+    fn read_state(&mut self, bytes: &[u8], shared: bool) -> Result<(), String> {
         self.idle_interrupted(true);
         self.spin.forget();
         let mut reader = Reader(bytes);
@@ -163,7 +180,7 @@ impl System {
             return Err("it was saved from another game".into());
         }
         let state = reader.section()?;
-        let saved: Saved = postcard::from_bytes(&state).map_err(|error| format!("the state could not be read, {error}"))?;
+        let mut saved: Saved = postcard::from_bytes(&state).map_err(|error| format!("the state could not be read, {error}"))?;
         let memories = [reader.section()?, reader.section()?, reader.section()?, reader.section()?];
         let phys = &self.memory.phys;
         let sizes = [phys.fcram.len(), phys.vram.len(), phys.dsp_ram.len(), phys.axi_wram.len()];
@@ -177,6 +194,13 @@ impl System {
             files.insert(handle, file);
         }
 
+        saved.services.fs.user_dir = self.services.fs.user_dir.clone();
+        saved.services.fs.files = files;
+        saved.services.fs.paths_from_state();
+        if shared && !saved.services.fs.keeps_to_user_dir() {
+            return Err("it has files open outside the game's save folders".into());
+        }
+
         // all of it read, the console takes it
         let phys = &mut self.memory.phys;
         for (memory, store) in memories.iter().zip([&mut phys.fcram, &mut phys.vram, &mut phys.dsp_ram, &mut phys.axi_wram]) {
@@ -185,10 +209,7 @@ impl System {
         self.memory.load_map(saved.map)?;
         self.cpu = saved.cpu;
         self.kernel = saved.kernel;
-        let user_dir = std::mem::take(&mut self.services.fs.user_dir);
         self.services = saved.services;
-        self.services.fs.user_dir = user_dir;
-        self.services.fs.files = files;
         // the computer's camera on while the state has a camera capturing
         crate::services::cam::capturing(self);
         // and the microphone while it has a title sampling

@@ -4691,6 +4691,7 @@ dependencies = [
  "bitflags 2.13.2",
  "chrono",
  "env_logger",
+ "flate2",
  "log",
  "lz4_flex",
  "postcard",

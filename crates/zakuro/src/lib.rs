@@ -155,6 +155,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         resize_after_full_screen: false,
     };
 
+    // ZAKURO_CHECK_REPLAY=folder plays a Mercenaries 3D replay w/o a window and prints how the match goes
+    if let (Some(dir), Some(every)) = (std::env::var_os("ZAKURO_CHECK_REPLAY").map(PathBuf::from), app.options.headless) {
+        app.start();
+        app.check_replay(&dir, every.max(1));
+        return;
+    }
     if let Some(frames) = app.options.headless {
         app.start();
         if let Some(game) = &mut app.game {
@@ -1594,6 +1600,39 @@ impl App {
     }
 
     /// runs one frame of the game
+    /// plays a replay from start to end, printing the match every so many frames
+    fn check_replay(&mut self, dir: &Path, every: u64) {
+        let (Some(mercs), Some(game)) = (&mut self.mercs, &mut self.game) else {
+            eprintln!("the replay's game isn't loaded");
+            std::process::exit(2);
+        };
+        let frames = match mercs.watch_folder(&mut game.system, dir) {
+            Ok(frames) => frames,
+            Err(error) => {
+                eprintln!("the replay can't be played: {error}");
+                std::process::exit(2);
+            }
+        };
+        let start = Instant::now();
+        for frame in 1..=frames {
+            self.emulate();
+            let Some(game) = &mut self.game else {
+                eprintln!("the game stopped at frame {frame}");
+                std::process::exit(1);
+            };
+            if frame % every == 0 || frame == frames {
+                let screen = zakuro_core::mercs3d::screen(&mut game.system);
+                println!(
+                    "{frame} {screen:?} {:?} at {:?} [{:.0} frames a second, {} went on]",
+                    zakuro_core::mercs3d::match_info(&mut game.system),
+                    zakuro_core::mercs3d::player_position(&mut game.system),
+                    frame as f64 / start.elapsed().as_secs_f64(),
+                    game.system.finished_late
+                );
+            }
+        }
+    }
+
     fn emulate(&mut self) {
         let Some(game) = &mut self.game else { return };
         let input = match &mut game.replay {
@@ -1817,7 +1856,7 @@ impl App {
             Ok(()) => {
                 log::info!("loaded the state from {}", path.display());
                 if let Some(mercs) = &mut self.mercs {
-                    mercs.state_loaded();
+                    mercs.state_loaded(&mut game.system);
                 }
                 self.menus.toast = Some((format!("Loaded slot {slot}"), Instant::now()));
                 self.menus.menu_open = false;

@@ -807,6 +807,7 @@ impl Mercs {
         if self.screen == Screen::Match && game::start_points(system).is_some_and(|(_, _, points)| points.iter().all(|point| !point.used)) {
             self.screen = Screen::Other;
         }
+        system.finish_updates = self.replays.steady() && self.screen == Screen::Match;
     }
 
     /// what the controls carry from frame to frame, set the same way a recording starts and its playback does
@@ -827,9 +828,10 @@ impl Mercs {
     }
 
     /// a save state was loaded: no recording goes on, a replay being watched stops where it is
-    pub fn state_loaded(&mut self) {
+    pub fn state_loaded(&mut self, system: &mut System) {
         self.replays.interrupted();
         if let Some(playback) = self.replays.playback.take() {
+            playback.leave_user_dir(system);
             self.settings = playback.own_settings;
         }
         self.replay_reset();
@@ -838,6 +840,17 @@ impl Mercs {
     /// how fast the frontend should run while a replay plays
     pub fn replay_pace(&self) -> Option<crate::mercs3d_replay::Pace> {
         self.replays.pace()
+    }
+
+    /// watches the replay in a folder, for checking it w/o a window; how many frames it has
+    pub fn watch_folder(&mut self, system: &mut System, dir: &Path) -> Result<u64, String> {
+        let text = std::fs::read_to_string(dir.join("meta.toml")).map_err(|error| format!("meta.toml: {error}"))?;
+        let meta = toml::from_str(&text).map_err(|error| format!("meta.toml: {error}"))?;
+        let entry = crate::mercs3d_replay::ReplayEntry { dir: dir.to_owned(), meta, size: 0 };
+        self.replays.watch(system, &entry, &self.settings)?;
+        self.read_screen(system);
+        self.replay_reset();
+        Ok(self.replays.playback.as_ref().map_or(0, |playback| playback.frames()))
     }
 
     fn watch_replay(&mut self, system: &mut System, index: usize, requests: &mut Vec<Request>) {
@@ -896,6 +909,7 @@ impl Mercs {
             for (index, entry) in self.replays.list.iter_mut().enumerate() {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let entry_whole = entry.whole();
                     let meta = &mut entry.meta;
                     ui.label(RichText::new(meta.title()).strong());
                     // the default title already says who and where
@@ -906,7 +920,10 @@ impl Mercs {
                     let when = chrono::DateTime::from_timestamp(meta.recorded, 0)
                         .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                         .unwrap_or_default();
-                    ui.label(RichText::new(format!("Score {} · {}:{:02} · {when} · {:.0} MB", meta.score, seconds / 60, seconds % 60, entry.size as f64 / 1e6)).weak());
+                    ui.label(RichText::new(format!("Score {} · {}:{:02} · {when} · {:.1} MB", meta.score, seconds / 60, seconds % 60, entry.size as f64 / 1e6)).weak());
+                    if entry_whole {
+                        ui.label(RichText::new("Older recording: plays right on this PC only, and holds data from the game, so don't share it.").weak());
+                    }
                     if !meta.note.is_empty() && self.editing_replay != Some(index) {
                         ui.label(RichText::new(&meta.note).italics());
                     }
@@ -988,6 +1005,10 @@ impl Mercs {
                     } else if playback.ended() {
                         ui.label("The end");
                     }
+                    if let Some(since) = playback.drifted {
+                        ui.label(RichText::new(format!("Not the match recorded since {}", clock(since))).color(Color32::from_rgb(230, 160, 60)))
+                            .on_hover_text("From here on the game went another way than when it was recorded.");
+                    }
                 });
                 let total = playback.frames();
                 let mut at = self.seek_drag.unwrap_or(playback.at.min(total));
@@ -1037,7 +1058,7 @@ impl Mercs {
     pub fn update(&mut self, system: &mut System) -> Vec<Request> {
         let mut requests = Vec::new();
         if self.applied_sixty != Some(self.settings.sixty) || self.frames % 30 == 0 {
-            game::set_sixty(system, self.settings.sixty);
+            game::set_sixty(system, self.settings.sixty, self.replays.steady());
             self.applied_sixty = Some(self.settings.sixty);
         }
         let now = Instant::now();
@@ -1940,7 +1961,7 @@ impl Mercs {
         }
         if self.settings != before {
             if self.settings.sixty != before.sixty {
-                game::set_sixty(system, self.settings.sixty);
+                game::set_sixty(system, self.settings.sixty, self.replays.steady());
                 self.applied_sixty = Some(self.settings.sixty);
                 requests.push(Request::Toast(if self.settings.sixty { "60 fps".into() } else { "30 fps".into() }));
             }

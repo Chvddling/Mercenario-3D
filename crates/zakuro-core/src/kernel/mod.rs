@@ -188,6 +188,11 @@ impl Kernel {
         self.current_thread.map(|id| self.thread(id))
     }
 
+    /// is any thread running or ready to
+    pub fn runnable(&self) -> bool {
+        self.threads.iter().any(|thread| thread.is_runnable())
+    }
+
     /// could a thread besides the running one take the core
     pub fn others_runnable(&self) -> bool {
         self.threads.iter().enumerate().any(|(id, thread)| Some(id as ThreadId) != self.current_thread && thread.is_runnable())
