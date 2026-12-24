@@ -1,0 +1,31 @@
+[package]
+name = "mercs-leaderboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Leaderboards for Resident Evil: The Mercenaries 3D runs: a server and its replay checker"
+
+[features]
+default = ["server"]
+# the program for hosts; the game itself only needs what's shared
+server = ["dep:tiny_http", "dep:rusqlite", "dep:env_logger"]
+
+[[bin]]
+name = "mercs-leaderboard"
+path = "src/main.rs"
+required-features = ["server"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.1"
+flate2 = "1"
+sha2 = "0.10"
+getrandom = "0.3"
+log.workspace = true
+# its own choice of crypto library needs more tools to build on Windows
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tiny_http = { version = "0.12", optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+env_logger = { version = "0.11", optional = true }

@@ -154,6 +154,8 @@ pub struct ScreenRef {
 }
 
 pub struct Gpu {
+    /// leaves every 3D draw out, for a game that's only run to see what comes of it
+    pub skip_drawing: bool,
     /// external registers, 0x1EF00000 up, indexed by word
     pub external: Box<[u32]>,
     /// PICA internal registers, written by command lists
@@ -210,6 +212,7 @@ impl Default for Gpu {
 impl Gpu {
     pub fn new() -> Gpu {
         Gpu {
+            skip_drawing: false,
             external: vec![0; EXTERNAL_REGISTER_WORDS].into_boxed_slice(),
             internal: vec![0; INTERNAL_REGISTER_WORDS].into_boxed_slice(),
             vertex_shader: shader::ShaderUnit::new(),
@@ -1103,6 +1106,9 @@ impl Gpu {
     /// kept out of write_internal, where every write paid for the stack a draw needs
     #[inline(never)]
     fn draw<M: GpuMemory>(&mut self, memory: &mut M, renderer: &mut dyn Renderer, indexed: bool) {
+        if self.skip_drawing {
+            return;
+        }
         if self.scouting {
             self.prepare_shaders();
             let handed = raster::hand_out(

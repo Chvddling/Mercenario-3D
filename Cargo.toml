@@ -7,6 +7,7 @@ members = [
     "crates/zakuro-gpu",
     "crates/zakuro-core",
     "crates/zakuro",
+    "crates/mercs-leaderboard",
 ]
 
 [workspace.package]
@@ -22,6 +23,7 @@ zakuro-fs     = { path = "crates/zakuro-fs" }
 zakuro-cpu    = { path = "crates/zakuro-cpu" }
 zakuro-gpu    = { path = "crates/zakuro-gpu" }
 zakuro-core   = { path = "crates/zakuro-core" }
+mercs-leaderboard = { path = "crates/mercs-leaderboard", default-features = false }
 
 log = "0.4"
 thiserror = "2"

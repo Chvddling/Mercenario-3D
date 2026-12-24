@@ -225,6 +225,11 @@ pub fn set_look_angles(system: &mut crate::System, on: bool, pitch: f32, yaw: f3
     write_code(&mut mem, LOOK_FLAG, on as u32);
 }
 
+/// the words in the game's program these functions write by the player's settings
+pub fn own_words() -> impl Iterator<Item = u32> {
+    [FOV_SCALE, LOOK_FLAG, LOOK_PITCH, LOOK_YAW, MELEE_FLAG, QTE_FLAG].into_iter().chain(ANIMATION_LOD)
+}
+
 /// the aim speed, 1 the game's own: the aim curve's outputs, over a curve that's still the analog aim patch's line
 pub fn set_aim_speed(system: &mut crate::System, speed: f32) {
     let mut mem = Mem(system);

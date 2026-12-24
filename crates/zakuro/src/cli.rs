@@ -12,6 +12,8 @@ pub struct Options {
     pub scale: Option<u32>,
     /// run w/o a window for this many frames, then report
     pub headless: Option<u64>,
+    /// play a Mercenaries 3D replay (its folder) w/o a window or a picture, and print what it comes to for a leaderboard
+    pub check_replay: Option<String>,
     pub profile: bool,
     pub new3ds: bool,
     /// skip loading a ROM entirely and just paint both screens solid colors
@@ -57,6 +59,8 @@ options:
   --scale <n>                      window scale factor (default: 2)
   (Esc opens the menu over a game, F1 pauses, F11 goes fullscreen)
   --headless <frames>              run without a window and print a report
+  --check-replay <folder>          play a Mercenaries 3D replay without a window and
+                                   print what it comes to, for a leaderboard
   --new3ds                         emulate a New 3DS
   --profile                        collect a sampling profile and print it
   --recompiled <path>              run code 3dsrecomp built for the title, a
@@ -93,6 +97,7 @@ pub fn parse() -> Result<Options, String> {
         renderer: None,
         scale: None,
         headless: None,
+        check_replay: None,
         profile: false,
         new3ds: false,
         test_pattern: false,
@@ -134,6 +139,7 @@ pub fn parse() -> Result<Options, String> {
                         .map_err(|_| format!("'{value}' is not a frame count"))?,
                 );
             }
+            "--check-replay" => options.check_replay = Some(args.next().ok_or("--check-replay needs a replay's folder")?),
             "--new3ds" => options.new3ds = true,
             "--rasterizer" => {
                 let value = args.next().ok_or("--rasterizer needs a value")?;
@@ -178,6 +184,9 @@ pub fn parse() -> Result<Options, String> {
     }
 
     options.rom = rom;
+    if options.check_replay.is_some() && options.rom.is_none() {
+        return Err("--check-replay needs a game".to_owned());
+    }
     if options.headless.is_some() && options.rom.is_none() && !options.test_pattern {
         print!("{USAGE}");
         return Err("--headless needs a game".to_owned());

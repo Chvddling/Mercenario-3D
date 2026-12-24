@@ -258,6 +258,31 @@ impl Default for MercsSettings {
 }
 
 impl MercsSettings {
+    /// why a match played w/ these can't go on a leaderboard; what the sliders give is all fine
+    pub fn unfair(&self) -> Option<&'static str> {
+        if !self.sixty {
+            return Some("leaderboards are for matches at 60 fps");
+        }
+        let controls = &self.controls;
+        let in_reach = (30.0..=300.0).contains(&controls.aim_speed) && (0.05..=1.0).contains(&controls.look_smoothing) && (0.5..=3.0).contains(&controls.look_sensitivity);
+        (!in_reach).then_some("its control settings are beyond what the game offers")
+    }
+
+    /// how the match is played, for a leaderboard to show
+    pub fn setup(&self) -> Vec<String> {
+        let mut setup = vec![if self.controls.type_b { "Type B" } else { "Type A" }.to_owned()];
+        if self.controls.re5_aim {
+            setup.push("RE5 aiming".into());
+        }
+        if self.mouse_keyboard.enabled {
+            setup.push("Mouse and keyboard on".into());
+        }
+        if self.camera.custom {
+            setup.push(format!("FOV {:.0}", self.camera.fov_standing));
+        }
+        setup
+    }
+
     fn load(path: &Path) -> MercsSettings {
         std::fs::read_to_string(path).ok().and_then(|text| toml::from_str(&text).ok()).unwrap_or_default()
     }
@@ -314,6 +339,7 @@ pub enum Request {
 enum PanelTab {
     Settings,
     Replays,
+    Leaderboard,
 }
 
 pub struct Mercs {
@@ -337,6 +363,7 @@ pub struct Mercs {
     match_paused: bool,
     /// match replays: recording the match, the list, the one being watched
     pub replays: crate::mercs3d_replay::Replays,
+    board: crate::mercs3d_board::Leaderboard,
     tab: PanelTab,
     /// the replay whose name and note are being edited, and the one asked about deleting
     editing_replay: Option<usize>,
@@ -408,6 +435,11 @@ impl Mercs {
         let path = config_dir.map(|dir| dir.join("mercs3d.toml"));
         let settings = path.as_deref().map(MercsSettings::load).unwrap_or_default();
         let intro = settings.skip_intro.then(game::intro::IntroSkip::default);
+        let replays = crate::mercs3d_replay::Replays::new(data_dir.as_deref());
+        let mut board = crate::mercs3d_board::Leaderboard::new(data_dir.as_deref());
+        if let Some(newest) = replays.list.first() {
+            board.played(newest.meta.mission);
+        }
         Mercs {
             intro,
             settings,
@@ -421,15 +453,20 @@ impl Mercs {
             ran: 0,
             mk: crate::mercs3d_mouse::MouseKeyboard::default(),
             match_paused: false,
-            replays: crate::mercs3d_replay::Replays::new(data_dir.as_deref()),
-            tab: PanelTab::Settings,
+            replays,
+            board,
+            tab: match std::env::var("ZAKURO_MERCS_PANEL").as_deref() {
+                Ok("replays") => PanelTab::Replays,
+                Ok("leaderboard") => PanelTab::Leaderboard,
+                _ => PanelTab::Settings,
+            },
             editing_replay: None,
             deleting_replay: None,
             seek_drag: None,
             mk_lost: 0,
             prompts: Vec::new(),
             prompt_textures: HashMap::new(),
-            // ZAKURO_MERCS_PANEL=1 opens the panel from the start, for looking at it w/o a keyboard
+            // ZAKURO_MERCS_PANEL=1 (or replays, leaderboard) opens the panel from the start, for looking at it w/o a keyboard
             panel_open: std::env::var_os("ZAKURO_MERCS_PANEL").is_some(),
             screen: Screen::Other,
             dots: Vec::new(),
@@ -844,9 +881,7 @@ impl Mercs {
 
     /// watches the replay in a folder, for checking it w/o a window; how many frames it has
     pub fn watch_folder(&mut self, system: &mut System, dir: &Path) -> Result<u64, String> {
-        let text = std::fs::read_to_string(dir.join("meta.toml")).map_err(|error| format!("meta.toml: {error}"))?;
-        let meta = toml::from_str(&text).map_err(|error| format!("meta.toml: {error}"))?;
-        let entry = crate::mercs3d_replay::ReplayEntry { dir: dir.to_owned(), meta, size: 0 };
+        let entry = crate::mercs3d_replay::ReplayEntry::open(dir)?;
         self.replays.watch(system, &entry, &self.settings)?;
         self.read_screen(system);
         self.replay_reset();
@@ -855,7 +890,11 @@ impl Mercs {
 
     fn watch_replay(&mut self, system: &mut System, index: usize, requests: &mut Vec<Request>) {
         let Some(entry) = self.replays.list.get(index).cloned() else { return };
-        match self.replays.watch(system, &entry, &self.settings) {
+        self.watch_entry(system, &entry, requests);
+    }
+
+    fn watch_entry(&mut self, system: &mut System, entry: &crate::mercs3d_replay::ReplayEntry, requests: &mut Vec<Request>) {
+        match self.replays.watch(system, entry, &self.settings) {
             Ok(()) => {
                 self.read_screen(system);
                 self.replay_reset();
@@ -920,9 +959,12 @@ impl Mercs {
                     let when = chrono::DateTime::from_timestamp(meta.recorded, 0)
                         .map(|time| time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string())
                         .unwrap_or_default();
-                    ui.label(RichText::new(format!("Score {} · {}:{:02} · {when} · {:.1} MB", meta.score, seconds / 60, seconds % 60, entry.size as f64 / 1e6)).weak());
+                    ui.label(RichText::new(format!("Score {}{} · {}:{:02} · {when} · {:.1} MB", meta.score, if meta.rules > 0 { format!(" · {} routed", meta.routed) } else { String::new() }, seconds / 60, seconds % 60, entry.size as f64 / 1e6)).weak());
                     if entry_whole {
                         ui.label(RichText::new("Older recording: plays right on this PC only, and holds data from the game, so don't share it.").weak());
+                    }
+                    if let Some(uploaded) = &entry.uploaded {
+                        ui.label(RichText::new(uploaded.line()).weak());
                     }
                     if !meta.note.is_empty() && self.editing_replay != Some(index) {
                         ui.label(RichText::new(&meta.note).italics());
@@ -978,6 +1020,126 @@ impl Mercs {
         }
         if let Some(index) = watch {
             self.watch_replay(system, index, requests);
+        }
+    }
+
+    /// what the leaderboard server had to say
+    fn board_news(&mut self, system: &mut System, requests: &mut Vec<Request>) {
+        use crate::mercs3d_board::News;
+        for news in self.board.tick(&self.replays.list) {
+            match news {
+                News::Toast(text) => {
+                    self.replays.refresh();
+                    requests.push(Request::Toast(text));
+                }
+                News::Watch(dir, title) => {
+                    // not over a replay started since
+                    if self.replays.playing() {
+                        continue;
+                    }
+                    match crate::mercs3d_replay::ReplayEntry::open(&dir) {
+                        Ok(mut entry) => {
+                            entry.meta.name = title;
+                            self.watch_entry(system, &entry, requests);
+                        }
+                        Err(error) => requests.push(Request::Toast(format!("The replay can't be played: {error}"))),
+                    }
+                }
+            }
+        }
+    }
+
+    /// the Leaderboard tab: the server, then a mission's board
+    fn leaderboard_tab(&mut self, ui: &mut egui::Ui) {
+        let playing = self.replays.playing();
+        let board = &mut self.board;
+        ui.label("Once connected, every match that ends on the results screen is uploaded with its replay. The server plays the replay to check it, and your best run with each character goes on the board.");
+        ui.horizontal(|ui| {
+            ui.label("Server");
+            ui.add(egui::TextEdit::singleline(&mut board.typed_server).hint_text("address from the host").desired_width(210.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut board.typed_name).char_limit(20).desired_width(160.0));
+            let ready = !board.connecting && !board.typed_server.trim().is_empty() && !board.typed_name.trim().is_empty();
+            if ui.add_enabled(ready, egui::Button::new(if board.connected() { "Save" } else { "Connect" })).clicked() {
+                board.connect();
+            }
+            if board.connected() && ui.button("Disconnect").clicked() {
+                board.disconnect();
+            }
+            if board.connecting {
+                ui.spinner();
+            }
+        });
+        if let Some(notice) = &board.notice {
+            ui.label(RichText::new(notice).color(Color32::from_rgb(230, 160, 60)));
+        }
+        if !board.connected() {
+            ui.label(RichText::new("Not connected: nothing is uploaded.").weak());
+            return;
+        }
+        if ui.checkbox(&mut board.settings.upload, "Upload my runs by themselves").changed() {
+            board.save();
+            board.hurry();
+        }
+        if let Some(path) = board.path() {
+            ui.label(RichText::new(format!("Your account is the key in {}: keep a copy, and give it to no one.", path.display())).weak().size(11.0));
+        }
+        ui.separator();
+        let mut mission = board.mission;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("board mission").selected_text(mercs_leaderboard::mission_label(mission)).show_ui(ui, |ui| {
+                for id in crate::mercs3d_replay::missions() {
+                    ui.selectable_value(&mut mission, id, mercs_leaderboard::mission_label(id));
+                }
+            });
+            let refresh = ui.button("Refresh").clicked();
+            if mission != board.mission || refresh || (board.board.is_none() && !board.loading) {
+                board.show(mission);
+            }
+            if board.loading {
+                ui.spinner();
+            }
+        });
+        let mut fetch = None;
+        match &board.board {
+            Some(Ok(list)) if list.entries.is_empty() => {
+                ui.label(RichText::new("No runs here yet.").weak());
+            }
+            Some(Ok(list)) => {
+                egui::ScrollArea::vertical().max_height(ui.ctx().content_rect().height() * 0.5).show(ui, |ui| {
+                    egui::Grid::new("board").striped(true).num_columns(7).show(ui, |ui| {
+                        for title in ["", "Player", "Character", "Score", "Time", "Routed", ""] {
+                            ui.label(RichText::new(title).weak());
+                        }
+                        ui.end_row();
+                        for entry in &list.entries {
+                            let run = &entry.run;
+                            let seconds = run.seconds.max(0.0) as u32;
+                            ui.label(entry.rank.to_string());
+                            ui.label(RichText::new(&entry.player).strong());
+                            ui.label(&run.character).on_hover_text(loadout_text(run));
+                            ui.label(run.score.to_string());
+                            ui.label(format!("{}:{:02}", seconds / 60, seconds % 60));
+                            ui.label(run.routed.to_string());
+                            if board.fetching.as_deref() == Some(entry.id.as_str()) {
+                                ui.spinner();
+                            } else if ui.add_enabled(!playing && board.fetching.is_none(), egui::Button::new("▶ Watch")).clicked() {
+                                fetch = Some((entry.id.clone(), format!("{} · {} · {}", entry.player, run.character, mercs_leaderboard::mission_label(run.mission))));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            Some(Err(error)) => {
+                ui.label(RichText::new(error).color(Color32::from_rgb(230, 160, 60)));
+            }
+            None => {}
+        }
+        if let Some((id, title)) = fetch {
+            board.fetch(&id, title);
         }
     }
 
@@ -1068,9 +1230,17 @@ impl Mercs {
         self.read_screen(system);
         self.prompts = system.gpu.take_prompts();
         // a match starting is recorded from here on, from the same start a playback has
+        let saved = self.replays.list.len();
         if self.replays.after_frame(system, self.screen, self.match_paused) {
             self.replay_reset();
         }
+        if self.replays.list.len() > saved {
+            if let Some(newest) = self.replays.list.first() {
+                self.board.played(newest.meta.mission);
+            }
+            self.board.hurry();
+        }
+        self.board_news(system, &mut requests);
         if let Some(notice) = self.replays.notice.take() {
             requests.push(Request::Toast(notice));
         }
@@ -1727,10 +1897,15 @@ impl Mercs {
           ui.horizontal(|ui| {
               ui.selectable_value(&mut self.tab, PanelTab::Settings, "Settings");
               ui.selectable_value(&mut self.tab, PanelTab::Replays, format!("Replays ({})", self.replays.list.len()));
+              ui.selectable_value(&mut self.tab, PanelTab::Leaderboard, "Leaderboard");
           });
           ui.separator();
           if self.tab == PanelTab::Replays {
               self.replays_tab(ui, system, requests);
+              return;
+          }
+          if self.tab == PanelTab::Leaderboard {
+              self.leaderboard_tab(ui);
               return;
           }
           if self.replays.playing() {
@@ -1971,6 +2146,13 @@ impl Mercs {
 }
 
 /// a replay's title w/o the player's own name
+/// what a board's run was played w/, for its tooltip
+fn loadout_text(run: &mercs_leaderboard::Run) -> String {
+    let skills: Vec<String> = run.skills.iter().filter_map(|(skill, level)| Some(format!("{} Lv.{}", mercs_leaderboard::skill_name(*skill)?, level + 1))).collect();
+    let skills = if skills.is_empty() { "No skills".to_owned() } else { skills.join(", ") };
+    format!("{}Weapon set {}\n{skills}\nLongest combo {}\n{}", if run.costume { "Second costume\n" } else { "" }, run.weapon_set + 1, run.max_combo, run.setup.join(", "))
+}
+
 fn meta_default_title(meta: &crate::mercs3d_replay::ReplayMeta) -> String {
     crate::mercs3d_replay::ReplayMeta { name: String::new(), ..meta.clone() }.title()
 }

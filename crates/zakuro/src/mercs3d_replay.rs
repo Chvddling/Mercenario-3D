@@ -69,6 +69,11 @@ pub struct ReplayMeta {
     pub version: String,
     /// recorded w/ every step the same length, not so for the first ones
     pub steady: bool,
+    /// enemies routed and the longest combo, as the results show them
+    pub routed: u32,
+    pub max_combo: u32,
+    /// the leaderboards' number for how matches play out in this build (mercs_leaderboard::RULES)
+    pub rules: u32,
 }
 
 impl ReplayMeta {
@@ -81,11 +86,11 @@ impl ReplayMeta {
     }
 }
 
-/// "Mission 3-2", "Mission EX-4"
-pub fn mission_label(id: u32) -> String {
-    let level = (id >> 8) & 0xFF;
-    let number = (id & 0xFF) + 1;
-    if level >= 5 { format!("Mission EX-{number}") } else { format!("Mission {}-{number}", level + 1) }
+pub use mercs_leaderboard::mission_label;
+
+/// every mission's id: levels 1 and 2 w/ three each, 3 to 5 w/ five, then the nine EX ones
+pub fn missions() -> impl Iterator<Item = u32> {
+    [3u32, 3, 5, 5, 5, 9].into_iter().enumerate().flat_map(|(level, count)| (0..count).map(move |number| (level as u32) << 8 | number))
 }
 
 /// the stages as the game's text names them (MER_MSG stage_name_00 to 11)
@@ -255,6 +260,9 @@ impl Recording {
             seconds: self.info.elapsed,
             version: env!("CARGO_PKG_VERSION").to_owned(),
             steady: true,
+            routed: self.info.kills,
+            max_combo: self.info.max_combo,
+            rules: mercs_leaderboard::RULES,
         };
         std::fs::write(self.dir.join("meta.toml"), toml::to_string(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let name = self.dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(RECORDING_PREFIX)).unwrap_or("replay").to_owned();
@@ -262,7 +270,7 @@ impl Recording {
         std::fs::rename(&self.dir, &dir).map_err(|e| e.to_string())?;
         self.kept = true;
         let size = folder_size(&dir);
-        Ok(ReplayEntry { dir, meta, size })
+        Ok(ReplayEntry { dir, meta, size, uploaded: None })
     }
 }
 
@@ -315,9 +323,18 @@ pub struct ReplayEntry {
     pub dir: PathBuf,
     pub meta: ReplayMeta,
     pub size: u64,
+    /// how it went on the leaderboard
+    pub uploaded: Option<crate::mercs3d_board::Uploaded>,
 }
 
 impl ReplayEntry {
+    /// a replay's folder
+    pub fn open(dir: &Path) -> Result<ReplayEntry, String> {
+        let text = std::fs::read_to_string(dir.join("meta.toml")).map_err(|error| format!("meta.toml: {error}"))?;
+        let meta = toml::from_str(&text).map_err(|error| format!("meta.toml: {error}"))?;
+        Ok(ReplayEntry { dir: dir.to_owned(), meta, size: folder_size(dir), uploaded: crate::mercs3d_board::Uploaded::of(dir) })
+    }
+
     /// one of the first replays, w/ a whole save state in it
     pub fn whole(&self) -> bool {
         !self.dir.join(LEAN_START).exists()
@@ -391,6 +408,10 @@ impl Playback {
         self.seek_to = Some(frame.min(self.frames()));
     }
 
+    pub fn all_settings(&self) -> impl Iterator<Item = &MercsSettings> {
+        self.settings.iter().map(|(_, settings)| settings)
+    }
+
     /// the settings a frame plays under
     fn settings_at(&self, frame: u64) -> Option<&MercsSettings> {
         self.settings.iter().rev().find(|(from, _)| *from <= frame).map(|(_, s)| s)
@@ -450,12 +471,7 @@ impl Replays {
             .flatten()
             .flatten()
             .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
-            .filter_map(|entry| {
-                let dir = entry.path();
-                let meta: ReplayMeta = toml::from_str(&std::fs::read_to_string(dir.join("meta.toml")).ok()?).ok()?;
-                let size = folder_size(&dir);
-                Some(ReplayEntry { dir, meta, size })
-            })
+            .filter_map(|entry| ReplayEntry::open(&entry.path()).ok())
             .collect();
         list.sort_by(|a, b| b.meta.recorded.cmp(&a.meta.recorded));
         self.list = list;
@@ -536,7 +552,7 @@ impl Replays {
         }
         if running {
             if let Some(info) = info.clone() {
-                recording.info = MatchInfo { character: if info.character.is_empty() { recording.info.character.clone() } else { info.character }, ..info };
+                recording.info.go_on(info);
             }
         }
         // ZAKURO_REPLAY_TEST_END=<frames> takes the results screen as shown that many frames in, to test w/o playing a match out
@@ -544,11 +560,12 @@ impl Replays {
         if screen == Screen::Results || test_end {
             if recording.results_at.is_none() {
                 recording.results_at = Some(recording.frames);
-                if let Some(info) = info.filter(|info| info.score >= recording.info.score) {
-                    recording.info.score = info.score;
-                }
                 log::info!("replay: the match ended on the results screen");
             }
+        }
+        // the game adds the last combo and the time left once the results are up
+        if recording.results_at.is_some() {
+            recording.info.end_on(info.as_ref());
         }
         let tail = if std::env::var_os("ZAKURO_REPLAY_TEST_END").is_some() { 0 } else { RESULTS_TAIL };
         let tail_done = recording.results_at.is_some_and(|at| recording.frames >= at + tail);
@@ -673,7 +690,10 @@ impl Replays {
                 let name = file.file_name().to_string_lossy().into_owned();
                 let from: u64 = name.strip_prefix("settings-")?.strip_suffix(".toml")?.parse().ok()?;
                 let text = std::fs::read_to_string(file.path()).ok()?;
-                Some((from, toml::from_str(&text).ok()?))
+                let mut settings: MercsSettings = toml::from_str(&text).ok()?;
+                // it writes states and a log, a replay has no business to
+                settings.stuck_watch = false;
+                Some((from, settings))
             })
             .collect();
         settings.sort_by_key(|(from, _)| *from);

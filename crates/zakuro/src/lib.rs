@@ -13,6 +13,7 @@ mod mercs3d;
 mod mercs3d_icons;
 mod mercs3d_icons_table;
 mod mercs3d_mouse;
+mod mercs3d_board;
 mod mercs3d_replay;
 mod microphone;
 mod present;
@@ -155,6 +156,12 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         resize_after_full_screen: false,
     };
 
+    if let Some(dir) = app.options.check_replay.clone() {
+        app.start();
+        let outcome = app.check_run(Path::new(&dir));
+        println!("{}", serde_json::to_string(&outcome).expect("an outcome is plain data"));
+        return;
+    }
     // ZAKURO_CHECK_REPLAY=folder plays a Mercenaries 3D replay w/o a window and prints how the match goes
     if let (Some(dir), Some(every)) = (std::env::var_os("ZAKURO_CHECK_REPLAY").map(PathBuf::from), app.options.headless) {
         app.start();
@@ -1601,6 +1608,68 @@ impl App {
 
     /// runs one frame of the game
     /// plays a replay from start to end, printing the match every so many frames
+    /// plays a replay for a leaderboard: whether it's a fair match from start to end, and its numbers as the game has them
+    fn check_run(&mut self, dir: &Path) -> mercs_leaderboard::Outcome {
+        use mercs_leaderboard::Outcome;
+        use zakuro_core::mercs3d as game;
+        let rejected = |reason: &str| Outcome::Rejected { reason: reason.to_owned() };
+        let failed = |reason: &str| Outcome::Failed { reason: reason.to_owned() };
+        let (Some(mercs), Some(running)) = (&mut self.mercs, &mut self.game) else { return failed("the game isn't loaded") };
+        let program = game::program(&mut running.system);
+        let frames = match mercs.watch_folder(&mut running.system, dir) {
+            Ok(frames) => frames,
+            Err(error) => return failed(&error),
+        };
+        running.system.gpu.skip_drawing = true;
+        if let Some(reason) = game::unfair_start(&mut running.system, &program) {
+            return Outcome::Rejected { reason };
+        }
+        let Some(playback) = &mercs.replays.playback else { return failed("the replay doesn't play") };
+        if !playback.entry.meta.steady || playback.entry.meta.rules != mercs_leaderboard::RULES {
+            return rejected("it was recorded with another version of the game");
+        }
+        if let Some(reason) = playback.all_settings().find_map(mercs3d::MercsSettings::unfair) {
+            return rejected(reason);
+        }
+        let setup = playback.all_settings().next().map(mercs3d::MercsSettings::setup).unwrap_or_default();
+        let loadout = game::loadout(&mut running.system).unwrap_or_default();
+        let mut info = game::MatchInfo::default();
+        for _ in 0..frames {
+            self.emulate();
+            let (Some(mercs), Some(running)) = (&self.mercs, &mut self.game) else { return failed("the game stopped") };
+            if mercs.replays.playback.as_ref().is_some_and(|playback| playback.drifted.is_some()) {
+                return rejected("the match doesn't play out as it was recorded");
+            }
+            let now = game::match_info(&mut running.system);
+            if game::screen(&mut running.system) == game::Screen::Results {
+                info.end_on(now.as_ref());
+            } else if let Some(now) = now {
+                info.go_on(now);
+            }
+        }
+        let Some(running) = &mut self.game else { return failed("the game stopped") };
+        if game::screen(&mut running.system) != game::Screen::Results {
+            return rejected("it doesn't end on the results screen");
+        }
+        let name = mercs3d_replay::character_name(&info.character);
+        let character = mercs_leaderboard::client::without_costume(&name).to_owned();
+        Outcome::Valid {
+            run: mercs_leaderboard::Run {
+                mission: info.mission,
+                stage: info.stage,
+                costume: character != name,
+                character,
+                score: info.score,
+                seconds: info.elapsed,
+                routed: info.kills,
+                max_combo: info.max_combo,
+                weapon_set: loadout.weapon_set,
+                skills: loadout.skills.to_vec(),
+                setup,
+            },
+        }
+    }
+
     fn check_replay(&mut self, dir: &Path, every: u64) {
         let (Some(mercs), Some(game)) = (&mut self.mercs, &mut self.game) else {
             eprintln!("the replay's game isn't loaded");

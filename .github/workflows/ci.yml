@@ -29,3 +29,11 @@ jobs:
         with:
           name: zakuro-windows
           path: target/release/zakuro.exe
+      - name: Keep the leaderboard server, for hosts
+        if: runner.os != 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mercs-leaderboard-${{ runner.os == 'Windows' && 'windows' || 'linux' }}
+          path: |
+            target/release/mercs-leaderboard${{ runner.os == 'Windows' && '.exe' || '' }}
+            docs/leaderboard.md
