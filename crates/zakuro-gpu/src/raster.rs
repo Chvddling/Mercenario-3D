@@ -1109,19 +1109,47 @@ fn output_semantics(registers: &[u32]) -> [u32; 24] {
     semantics
 }
 
-/// the output registers that place a vertex (its position,
-/// and the normal and view the lighting takes) and those of its textures' coords, one bit each
-pub(crate) fn placing_outputs(registers: &[u32]) -> (u16, u16) {
+/// the registers placing_outputs goes by besides the programs
+pub(crate) fn placing_registers(registers: &[u32]) -> impl Iterator<Item = u32> + '_ {
+    let single = [
+        REG_SHADER_OUTPUT_TOTAL,
+        REG_VS_OUTPUT_MASK,
+        REG_VS_OUTPUT_TOTAL,
+        REG_GS_BLOCK + SHADER_OUTPUT_MASK,
+        REG_GS_BLOCK + SHADER_INPUT_CONFIG,
+        REG_GS_BLOCK + SHADER_INPUT_MAP_LOW,
+        REG_GS_BLOCK + SHADER_INPUT_MAP_HIGH,
+    ];
+    single.into_iter().chain(REG_SHADER_OUTPUT_MAP..=REG_SHADER_OUTPUT_MAP_END).map(|register| registers[register])
+}
+
+/// the vertex shader's output registers that place a draw's vertices, w/ the ones that turn their lighting, one bit each,
+/// and those of the textures' coords
+/// w/ a geometry shader in use those are the ones it works them out from
+pub(crate) fn placing_outputs(registers: &[u32], geometry: Option<&ShaderUnit>) -> (u16, u16) {
     let map = read_output_map(registers);
-    let mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
+    let vertex_mask = registers[REG_VS_OUTPUT_MASK] & 0xFFFF;
+    let mask = if geometry.is_some() { registers[REG_GS_BLOCK + SHADER_OUTPUT_MASK] & 0xFFFF } else { vertex_mask };
     // the output register behind an attribute, as pack_outputs packs them
-    let register = |attribute: usize| (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).nth(attribute);
+    let register = |mask: u32, attribute: usize| (0..shader::OUTPUT_REGISTERS).filter(|r| mask == 0 || mask & (1 << r) != 0).nth(attribute);
     let outputs = |slots: &mut dyn Iterator<Item = (usize, usize)>| {
-        slots.filter_map(|(attribute, _)| register(attribute)).fold(0, |outputs, register| outputs | 1 << register)
+        slots.filter_map(|(attribute, _)| register(mask, attribute)).fold(0u16, |outputs, register| outputs | 1 << register)
     };
     let placing = outputs(&mut map.position.into_iter().chain(map.quaternion.into_iter().flatten()).chain(map.view.into_iter().flatten()));
     let coordinates = outputs(&mut map.texcoords.into_iter().flatten().flatten());
-    (placing, coordinates)
+    let Some(geometry) = geometry else { return (placing, coordinates) };
+    // the vertices of an invocation go into its input registers one after the other (see geometry_stage)
+    let per_vertex = ((registers[REG_VS_OUTPUT_TOTAL] & 0xF) + 1) as usize;
+    let per_invocation = ((registers[REG_GS_BLOCK + SHADER_INPUT_CONFIG] & 0xF) + 1) as usize;
+    let inputs = registers[REG_GS_BLOCK + SHADER_INPUT_MAP_LOW] as u64 | (registers[REG_GS_BLOCK + SHADER_INPUT_MAP_HIGH] as u64) << 32;
+    let before = |outputs: u16| {
+        let read = geometry.inputs_feeding(outputs);
+        (0..per_invocation)
+            .filter(|slot| read & 1 << ((inputs >> (slot * 4)) & 0xF) != 0)
+            .filter_map(|slot| register(vertex_mask, slot % per_vertex))
+            .fold(0u16, |outputs, register| outputs | 1 << register)
+    };
+    (before(placing), before(coordinates))
 }
 
 /// the semantics output_semantics worked out for the last draw,
@@ -3001,6 +3029,52 @@ fn fetch<M: GpuMemory>(registers: &[u32], memory: &mut M, scratch: &mut Scratch,
     }
     let attribute_base = loc_register(registers, REG_ATTRIBUTE_BASE);
     scratch.plans.current().fetch_all(memory, attribute_base, &scratch.unique, &mut scratch.inputs);
+}
+
+/// the shader inputs of each vertex a draw names, once each, and which one each vertex of the draw is when it's indexed
+pub(crate) fn read_vertices<M: GpuMemory>(
+    registers: &[u32],
+    fixed_attributes: &[Vec4; 16],
+    memory: &mut M,
+    resources: &mut Resources,
+    indexed: bool,
+) -> (Vec<[Vec4; shader::INPUT_REGISTERS]>, Option<Vec<usize>>) {
+    let mut scratch = resources.scratch.take().unwrap_or_default();
+    read_indices(registers, memory, &mut scratch, indexed);
+    scratch.plans.update(registers, fixed_attributes);
+    fetch(registers, memory, &mut scratch, indexed);
+    let read = (scratch.inputs.clone(), indexed.then(|| scratch.order.clone()));
+    resources.scratch = Some(scratch);
+    read
+}
+
+/// where a draw's vertices end up, in clip space
+pub(crate) fn clip_positions(
+    registers: &[u32],
+    vertex_shader: &ShaderUnit,
+    geometry_shader: &ShaderUnit,
+    inputs: &[[Vec4; shader::INPUT_REGISTERS]],
+    order: Option<&[usize]>,
+) -> Vec<Vec4> {
+    process_vertices(registers, vertex_shader, geometry_shader, inputs, order).0.iter().map(|vertex| vertex.clip).collect()
+}
+
+/// draws vertices given as shader inputs, each once, w/ which one each vertex of the draw is when it's indexed
+pub(crate) fn draw_vertices<M: GpuMemory>(
+    registers: &[u32],
+    vertex_shader: &ShaderUnit,
+    geometry_shader: &ShaderUnit,
+    memory: &mut M,
+    resources: &mut Resources,
+    inputs: &[[Vec4; shader::INPUT_REGISTERS]],
+    order: Option<&[usize]>,
+) {
+    // the ones the draw b4 left for the GPU aren't these
+    #[cfg(feature = "vulkan")]
+    if let Some(hardware) = resources.hardware.as_mut() {
+        hardware.forget_inputs();
+    }
+    rasterize(registers, memory, resources, Vertices::Unshaded { vertex_shader, geometry_shader, inputs, order });
 }
 
 /// draws vertices a title sent one attribute at a time thru the fixed attribute registers ("immediate mode")

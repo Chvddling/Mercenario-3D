@@ -153,6 +153,9 @@ pub struct ScreenRef {
     pub(crate) columns: u32,
 }
 
+/// vertices as shader inputs, each once, and which one each vertex of the draw is when it's indexed
+type MovedVertices = (Vec<[shader::Vec4; shader::INPUT_REGISTERS]>, Option<Vec<usize>>);
+
 pub struct Gpu {
     /// leaves every 3D draw out, for a game that's only run to see what comes of it
     pub skip_drawing: bool,
@@ -1142,6 +1145,7 @@ impl Gpu {
             Some(interpolation) => interpolation.draw(&self.internal, &self.vertex_shader, geometry.then_some(&self.geometry_shader), twins),
             None => None,
         };
+        let (between, moved) = self.move_vertices(memory, indexed, geometry, between);
         self.resources.set_pass(if between.is_some() { raster::Pass::Twinned } else { raster::Pass::Real });
         let vertices = raster::draw(
             &self.internal,
@@ -1156,16 +1160,29 @@ impl Gpu {
         if let Some(mut between) = between {
             self.swap_uniforms(&mut between);
             self.resources.set_pass(raster::Pass::Twin);
-            raster::draw(
-                &self.internal,
-                &self.vertex_shader,
-                &self.geometry_shader,
-                &self.fixed_attributes,
-                memory,
-                &mut self.resources,
-                indexed,
-                None,
-            );
+            match &moved {
+                Some((inputs, order)) => raster::draw_vertices(
+                    &self.internal,
+                    &self.vertex_shader,
+                    &self.geometry_shader,
+                    memory,
+                    &mut self.resources,
+                    inputs,
+                    order.as_deref(),
+                ),
+                None => {
+                    raster::draw(
+                        &self.internal,
+                        &self.vertex_shader,
+                        &self.geometry_shader,
+                        &self.fixed_attributes,
+                        memory,
+                        &mut self.resources,
+                        indexed,
+                        None,
+                    );
+                }
+            }
             self.swap_uniforms(&mut between);
             if let Some(interpolation) = &mut self.interpolation {
                 interpolation.give_back(between);
@@ -1173,6 +1190,72 @@ impl Gpu {
         }
         self.resources.set_pass(raster::Pass::Real);
         self.vertices_drawn += vertices as u64;
+    }
+
+    /// what the draw in between draws when the title writes the draw's vertices afresh every frame,
+    /// its uniforms, and its vertices halfway from where the frame b4's draw had them,
+    /// or none for the draw's own, when that one has others or they went too far to be the same ones
+    /// a flat draw, like the HUD is, has nothing a camera moves, only one that was drawn the very same way moves then
+    fn move_vertices<M: GpuMemory>(
+        &mut self,
+        memory: &mut M,
+        indexed: bool,
+        geometry: bool,
+        between: Option<Box<interpolation::Uniforms>>,
+    ) -> (Option<Box<interpolation::Uniforms>>, Option<MovedVertices>) {
+        let Some(interpolation) = self.interpolation.as_mut() else { return (between, None) };
+        let writes = interpolation.writes_vertices(&self.internal);
+        // the same way of drawing moved b4 when it isn't one only like it
+        let doubtful = geometry || interpolation.only_like();
+        if !self.resources.twins() || !(writes || (doubtful && between.is_some())) {
+            return (between, None);
+        }
+        let mut read = None;
+        let flat = interpolation.draws_flat().unwrap_or_else(|| {
+            let (inputs, order) = raster::read_vertices(&self.internal, &self.fixed_attributes, memory, &mut self.resources, indexed);
+            let clip = raster::clip_positions(&self.internal, &self.vertex_shader, &self.geometry_shader, &inputs, order.as_deref());
+            read = Some((inputs, order));
+            let flat = clip.iter().all(|clip| clip[3] == 1.0);
+            if !clip.is_empty() {
+                interpolation.found_flat(flat);
+            }
+            flat
+        });
+        if flat {
+            if !doubtful {
+                return (between, None);
+            }
+            between.into_iter().for_each(|between| interpolation.give_back(between));
+            return (None, None);
+        }
+        if !writes {
+            return (between, None);
+        }
+        let (inputs, order) =
+            read.unwrap_or_else(|| raster::read_vertices(&self.internal, &self.fixed_attributes, memory, &mut self.resources, indexed));
+        let uniforms = self.vertex_shader.float_uniforms.clone();
+        let feeding = interpolation.placing_inputs();
+        let pair = interpolation.vertices(interpolation::Written { inputs, order, uniforms });
+        let Some((before, own)) = pair.filter(|_| between.is_some()) else { return (between, None) };
+        let placing = |register: &usize| feeding & 1 << register != 0;
+        let moved = |(before, own): (&[shader::Vec4; 16], &[shader::Vec4; 16])| (0..16).filter(placing).any(|i| before[i] != own[i]);
+        if !before.inputs.iter().zip(&own.inputs).any(moved) {
+            return (between, None);
+        }
+        let clip = |unit: &shader::ShaderUnit, written: &interpolation::Written| {
+            raster::clip_positions(&self.internal, unit, &self.geometry_shader, &written.inputs, written.order.as_deref())
+        };
+        let mut unit = self.vertex_shader.clone();
+        unit.float_uniforms = before.uniforms.clone();
+        if !interpolation::near(&clip(&unit, before), &clip(&self.vertex_shader, own)) {
+            return (between, None);
+        }
+        let halfway = before.inputs.iter().zip(&own.inputs).map(|(before, own)| {
+            let half = |register: usize| std::array::from_fn(|i| before[register][i] + (own[register][i] - before[register][i]) * 0.5);
+            std::array::from_fn(|register| if placing(&register) { half(register) } else { own[register] })
+        });
+        let vertices = (halfway.collect(), own.order.clone());
+        (between, Some(vertices))
     }
 
     /// swaps the vertex shader's float uniforms for the ones given (the in between draw's) and back

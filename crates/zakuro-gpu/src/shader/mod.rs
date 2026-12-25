@@ -626,6 +626,54 @@ impl Program {
         }
     }
 
+    /// the input registers what lands in the given output registers can come from, one bit each (see uniforms_feeding)
+    pub(crate) fn inputs_feeding(&self, entry: u32, outputs: u16) -> u16 {
+        let reached = self.reached(entry);
+        let mut wanted = outputs as u32;
+        let mut inputs = 0u16;
+        loop {
+            let before = (wanted, inputs);
+            for op in self.ops.iter().zip(&reached).filter(|&(_, &reached)| reached).map(|(op, _)| op) {
+                let sources = match op.opcode {
+                    OpCode::Mad | OpCode::MadI => 3,
+                    OpCode::Mov | OpCode::Rcp | OpCode::Rsq | OpCode::Ex2 | OpCode::Lg2 | OpCode::Flr | OpCode::LitP => 1,
+                    opcode if opcode.writes() => 2,
+                    _ => continue,
+                };
+                if op.destination >= 0x20 || wanted & (1 << op.destination) == 0 {
+                    continue;
+                }
+                for source in &op.sources[..sources] {
+                    match source.register {
+                        0x00..=0x0F => inputs |= 1 << source.register,
+                        0x10..=0x1F => wanted |= 1 << source.register,
+                        _ => {}
+                    }
+                }
+            }
+            if (wanted, inputs) == before {
+                return inputs;
+            }
+        }
+    }
+
+    /// a hash of what the program can run from its entry point, and where
+    /// titles upload a program over the start of a longer one, whose end stays in the memory after it,
+    /// the same program goes by another fingerprint then
+    pub(crate) fn running(&self, entry: u32) -> u64 {
+        let mut hash = mix(0x9E37_79B9_7F4A_7C15, entry as u64);
+        for (pc, (op, _)) in self.ops.iter().zip(self.reached(entry)).enumerate().filter(|(_, (_, reached))| *reached) {
+            hash = mix(mix(hash, pc as u64), op.instruction.0 as u64);
+            // the descriptor it names, by what it says
+            hash = mix(hash, op.mask as u64);
+            for source in &op.sources {
+                hash = mix(hash, source.negate as u64);
+                hash = source.swizzle.iter().fold(hash, |hash, &component| mix(hash, component as u64));
+            }
+        }
+        hash
+    }
+
     /// the instructions the program can run from its entry point, thru whichever way each branch goes
     fn reached(&self, entry: u32) -> Vec<bool> {
         let mut reached = vec![false; self.ops.len()];
@@ -684,6 +732,16 @@ impl ShaderUnit {
         let (textured, textured_indexed) = program.uniforms_feeding(self.entry_point, coordinates);
         let own = direct | (indexed & !(textured | textured_indexed));
         (own, indexed & textured_indexed & !textured & !own)
+    }
+
+    /// a hash of what the unit runs (see Program::running), the fingerprint till the program is prepared
+    pub(crate) fn running(&self) -> u64 {
+        self.decoded.as_ref().map_or_else(|| self.fingerprint(), |program| program.running(self.entry_point))
+    }
+
+    /// the input registers what lands in the given output registers comes from, all of them till the program is prepared
+    pub(crate) fn inputs_feeding(&self, outputs: u16) -> u16 {
+        self.decoded.as_ref().map_or(!0, |program| program.inputs_feeding(self.entry_point, outputs))
     }
 }
 

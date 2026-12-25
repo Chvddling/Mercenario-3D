@@ -3828,6 +3828,11 @@ impl Hardware {
         kept.then_some(starts)
     }
 
+    /// the draw in between that follows brings vertices of its own
+    pub(super) fn forget_inputs(&mut self) {
+        self.twinned_inputs = None;
+    }
+
     pub(super) fn draw<M: GpuMemory>(&mut self, memory: &mut M, draw: &Draw) -> Result<(), String> {
         let pass = self.pass;
         if pass == Pass::Twin && !self.twins {

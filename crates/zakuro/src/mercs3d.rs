@@ -390,6 +390,9 @@ pub struct Mercs {
     /// the bottom screen's picture for the single screen layout
     bottom: Option<egui::TextureHandle>,
     bottom_pixels: Option<zakuro_core::Screen>,
+    /// are the pieces of the bottom screen drawn over the top one, from `bottom` till the next game frame's picture comes
+    /// a game frame is shown twice at 120 a second
+    bottom_shown: bool,
     /// the item pack as of the last frame
     weapons: Option<game::weapons::Weapons>,
     /// when each D-pad arm was last pressed: up, down, left, right
@@ -479,6 +482,7 @@ impl Mercs {
             spawn: None,
             bottom: None,
             bottom_pixels: None,
+            bottom_shown: false,
             weapons: None,
             flashes: [None; 4],
             held_dpad: PadState::empty(),
@@ -1282,6 +1286,7 @@ impl Mercs {
         // the bottom screen's picture, only while it's drawn over the top screen
         self.bottom_pixels = (self.single_screen_now() && self.screen == Screen::Match && (self.settings.minimap.show || self.settings.items.show))
             .then(|| system.read_screen_scaled(zakuro_common::Screen::Bottom));
+        self.bottom_shown = self.bottom_pixels.is_some();
         requests
     }
 
@@ -1568,15 +1573,14 @@ impl Mercs {
         }
 
         // the single screen layout's pieces of the bottom screen
-        if let (Some(top), Some((pixels, width, height))) = (top, self.bottom_pixels.take()) {
+        if let Some((pixels, width, height)) = self.bottom_pixels.take() {
             let image = egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels);
-            let texture = match &mut self.bottom {
-                Some(texture) => {
-                    texture.set(image, egui::TextureOptions::LINEAR);
-                    texture.clone()
-                }
-                None => self.bottom.insert(ctx.load_texture("mercs3d bottom", image, egui::TextureOptions::LINEAR)).clone(),
-            };
+            match &mut self.bottom {
+                Some(texture) => texture.set(image, egui::TextureOptions::LINEAR),
+                None => self.bottom = Some(ctx.load_texture("mercs3d bottom", image, egui::TextureOptions::LINEAR)),
+            }
+        }
+        if let (Some(top), Some(texture)) = (top, self.bottom.clone().filter(|_| self.bottom_shown)) {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("mercs3d single screen")));
             for (region, source, minimap) in [(self.settings.items, ITEMS_SOURCE, false), (self.settings.minimap, MINIMAP_SOURCE, true)] {
                 if !region.show || region.alpha <= 0.0 {
