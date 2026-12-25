@@ -273,7 +273,7 @@ fn main() {
         // moves the aim's pitch (both from ZAKURO_MERCS_TURN_FROM on)
         if frame >= std::env::var("ZAKURO_MERCS_TURN_FROM").ok().and_then(|f| f.parse().ok()).unwrap_or(0u64) {
             if let Some(degrees) = std::env::var("ZAKURO_MERCS_TURN").ok().and_then(|d| d.parse::<f32>().ok()) {
-                zakuro_core::mercs3d::controls::turn_player(&mut system, degrees.to_radians());
+                zakuro_core::mercs3d::controls::turn_player(&mut system, degrees.to_radians(), false);
             }
             if let Some(degrees) = std::env::var("ZAKURO_MERCS_PITCH").ok().and_then(|d| d.parse::<f32>().ok()) {
                 if let Some(pitch) = zakuro_core::mercs3d::controls::aim_pitch(&mut system) {

@@ -1,10 +1,12 @@
-//! what the game, the server and the checker share: the words of the API and the file a replay travels in
+//! what the game and the server share: the words of the API and the file a replay travels in
 //!
-//! The rules (docs/leaderboard.md): the numbers of a run come from the checker playing its replay, never from the
-//! player. A player has one entry per mission and character, the best one; costumes and loadouts are no other entry.
+//! The rules (docs/leaderboard.md): a run goes up w/ its replay, and is taken unless its score jumps (score.rs).
+//! Anything else is for people to see, watching the replay. A player has one entry per mission and character, the best
+//! one; costumes and loadouts are no other entry.
 
 pub mod client;
 pub mod pack;
+pub mod score;
 #[cfg(feature = "server")]
 pub mod server;
 
@@ -14,12 +16,12 @@ pub const API: u32 = 1;
 
 /// how matches play out: goes up when a change to the game's patches or the controls makes older replays play another
 /// way. a server says which it takes
-pub const RULES: u32 = 1;
+pub const RULES: u32 = 2;
 
 /// the most a replay may take, packed
 pub const MAX_REPLAY: usize = 12 << 20;
 
-/// a run as the checker saw it
+/// a run as its replay tells it
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Run {
     /// ((level - 1) << 8) | (number - 1), level 6 is EX
@@ -44,21 +46,9 @@ pub struct Run {
     pub setup: Vec<String>,
 }
 
-/// what a check came to, a line the game prints and the checker hands the server
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum Outcome {
-    Valid { run: Run },
-    Rejected { reason: String },
-    /// it couldn't be checked, which says nothing of the run
-    Failed { reason: String },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// waits for the checker
-    Pending,
     /// on the board
     Valid,
     /// was valid, the player has a better one since
@@ -73,7 +63,6 @@ pub enum Status {
 impl Status {
     pub fn word(self) -> &'static str {
         match self {
-            Status::Pending => "pending",
             Status::Valid => "valid",
             Status::Beaten => "beaten",
             Status::Rejected => "rejected",
@@ -83,7 +72,7 @@ impl Status {
     }
 
     pub fn of(word: &str) -> Option<Status> {
-        [Status::Pending, Status::Valid, Status::Beaten, Status::Rejected, Status::NotBetter, Status::Removed].into_iter().find(|status| status.word() == word)
+        [Status::Valid, Status::Beaten, Status::Rejected, Status::NotBetter, Status::Removed].into_iter().find(|status| status.word() == word)
     }
 }
 
@@ -131,12 +120,6 @@ pub struct Entry {
 pub struct Board {
     pub mission: u32,
     pub entries: Vec<Entry>,
-}
-
-/// POST /api/v1/check/next: the replay to check, at /api/v1/runs/{id}/replay
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Job {
-    pub id: String,
 }
 
 /// anything that went wrong
@@ -188,13 +171,5 @@ mod tests {
         assert_eq!(mission_label(0x300), "Mission 4-1");
         assert_eq!(mission_label(0x501), "Mission EX-2");
         assert_eq!((skill_name(24), skill_name(-1), skill_name(30)), (Some("Old School"), None, None));
-    }
-
-    #[test]
-    fn outcomes_read_as_written() {
-        let outcome = Outcome::Valid { run: Run { character: "Rebecca".into(), score: 2020, skills: vec![(24, 2)], ..Default::default() } };
-        let text = serde_json::to_string(&outcome).unwrap();
-        assert!(text.starts_with(r#"{"outcome":"valid","run":{"#), "{text}");
-        assert_eq!(serde_json::from_str::<Outcome>(&text).unwrap(), outcome);
     }
 }

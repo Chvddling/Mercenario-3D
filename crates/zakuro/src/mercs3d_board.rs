@@ -1,8 +1,7 @@
 //! leaderboards: runs uploaded to a server a host runs (crates/mercs-leaderboard), and its boards shown
 //!
 //! Nothing talks to any server until the player puts an address in and connects. From then on every match that ends on
-//! the results screen goes up by itself; the server's checker plays the replay and its numbers count. How a replay's
-//! upload went is kept in its folder (upload.toml), so one that couldn't go up is tried again later.
+//! the results screen goes up by itself, w/ its replay for everyone to watch. How a replay's upload went is kept in its folder (upload.toml), so one that couldn't go up is tried again later.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -15,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::mercs3d_replay::ReplayEntry;
 
 const UPLOAD: &str = "upload.toml";
-/// how long until a try that failed or a run still waiting is looked at again
+/// how long until a try that failed is made again
 const AGAIN: Duration = Duration::from_secs(45);
 
 /// leaderboard.toml, apart from the other settings since those go into replays and this has the player's key
@@ -54,7 +53,6 @@ impl Uploaded {
 
     pub fn line(&self) -> String {
         match (&self.run.status, &self.run.reason) {
-            (Status::Pending, _) => "Uploaded, waiting to be checked".into(),
             (Status::Valid, _) => "On the leaderboard".into(),
             (Status::Beaten | Status::NotBetter, _) => "Not on the leaderboard: you have a better run with this character".into(),
             (Status::Rejected, Some(reason)) => format!("Turned down: {reason}"),
@@ -198,7 +196,7 @@ impl Leaderboard {
         });
     }
 
-    /// now and then: takes what came in, sends up what hasn't gone yet, asks after what waits
+    /// now and then: takes what came in, sends up what hasn't gone yet
     pub fn tick(&mut self, replays: &[ReplayEntry]) -> Vec<News> {
         let mut news = Vec::new();
         while let Ok(event) = self.receive.try_recv() {
@@ -227,21 +225,15 @@ impl Leaderboard {
     fn look(&mut self, replays: &[ReplayEntry]) {
         let server = self.settings.server.clone();
         for entry in replays {
-            let was = Uploaded::of(&entry.dir).filter(|was| was.server == server);
-            let ask = match &was {
-                Some(was) if was.run.status == Status::Pending => Some(was.run.id.clone()),
-                Some(_) => continue,
-                None if self.settings.upload && entry.meta.rules == RULES && !entry.whole() && entry.meta.recorded >= self.settings.since => None,
-                None => continue,
-            };
+            let gone = Uploaded::of(&entry.dir).is_some_and(|was| was.server == server);
+            if gone || !self.settings.upload || entry.meta.rules != RULES || entry.whole() || entry.meta.recorded < self.settings.since {
+                continue;
+            }
             // one at a time; the next look comes right after one that worked
             let (send, client, dir) = (self.send.clone(), self.client(), entry.dir.clone());
             self.uploading = true;
             std::thread::spawn(move || {
-                let answer = match ask {
-                    Some(id) => client.run(&id),
-                    None => pack::pack(&dir).and_then(|packed| client.upload(&packed)),
-                };
+                let answer = pack::pack(&dir).and_then(|packed| client.upload(&packed));
                 let _ = send.send(Event::Uploaded(dir, server, answer));
             });
             return;
@@ -272,16 +264,10 @@ impl Leaderboard {
                 self.uploading = false;
                 match answer {
                     Ok(run) => {
-                        let before = Uploaded::of(&dir).map(|was| was.run.status);
                         let now = Uploaded { server, run };
-                        if before != Some(now.run.status) {
-                            log::info!("leaderboard: {}: {}", dir.display(), now.line());
-                            news.push(News::Toast(now.line()));
-                        }
-                        // still waiting isn't worth another question right away
-                        if now.run.status != Status::Pending || before.is_none() {
-                            self.hurry();
-                        }
+                        log::info!("leaderboard: {}: {}", dir.display(), now.line());
+                        news.push(News::Toast(now.line()));
+                        self.hurry();
                         let written = toml::to_string(&now).map_err(|error| error.to_string()).and_then(|text| std::fs::write(dir.join(UPLOAD), text).map_err(|error| error.to_string()));
                         if let Err(error) = written {
                             log::warn!("leaderboard: {error}");

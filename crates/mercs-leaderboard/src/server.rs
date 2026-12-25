@@ -1,6 +1,6 @@
 //! the server: a database, the replays in a folder, and the API over HTTP
 //!
-//! It never holds or needs the game. Replays wait here until a checker, which has it, fetches and plays them.
+//! It never holds or needs the game: what it looks at is how a run's score climbs (score.rs).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::{pack, Board, Entry, Info, Job, Outcome, Player, Problem, Run, RunStatus, Status, API, MAX_REPLAY, RULES};
+use crate::{pack, score, Board, Entry, Info, Player, Problem, Run, RunStatus, Status, API, MAX_REPLAY, RULES};
 
 /// leaderboard.toml, made on the first start
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -17,25 +17,18 @@ pub struct Config {
     pub name: String,
     /// the address and port it listens at
     pub listen: String,
-    /// what the checker shows to be let in, keep it secret
-    pub checker_key: String,
     /// the rules numbers it takes runs of
     pub rules: Vec<u32>,
-    /// how many runs of a player may wait at once, and of all players
-    pub waiting_per_player: u32,
-    pub waiting: u32,
+    /// a run whose score climbs by more than this in a second is turned down
+    pub most_points_a_second: u32,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { name: "Mercenaries 3D leaderboard".into(), listen: "0.0.0.0:8733".into(), checker_key: crate::random_key(), rules: vec![RULES], waiting_per_player: 10, waiting: 2000 }
+        Config { name: "Mercenaries 3D leaderboard".into(), listen: "0.0.0.0:8733".into(), rules: vec![RULES], most_points_a_second: score::MOST_A_SECOND }
     }
 }
 
-/// a checker that took a run and said nothing for this long lost it, seconds
-const LEASE: i64 = 45 * 60;
-/// after this many tries that didn't come to anything a run is turned down
-const TRIES: u32 = 3;
 const BOARD_LENGTH: u32 = 500;
 
 pub struct Server {
@@ -88,10 +81,9 @@ impl Server {
                  since INTEGER NOT NULL, banned INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS runs (
                  id TEXT PRIMARY KEY, player INTEGER NOT NULL REFERENCES players(id), status TEXT NOT NULL, reason TEXT,
-                 uploaded INTEGER NOT NULL, hash TEXT NOT NULL UNIQUE, tries INTEGER NOT NULL DEFAULT 0, taken INTEGER,
+                 uploaded INTEGER NOT NULL, hash TEXT NOT NULL UNIQUE,
                  mission INTEGER, character TEXT, score INTEGER, seconds REAL, run TEXT);
-             CREATE INDEX IF NOT EXISTS boards ON runs (mission, status, score);
-             CREATE INDEX IF NOT EXISTS waiting ON runs (status, uploaded);",
+             CREATE INDEX IF NOT EXISTS boards ON runs (mission, status, score);",
         )
         .map_err(|error| error.to_string())?;
         Ok(Server { config, replays, db: Mutex::new(db) })
@@ -114,9 +106,7 @@ impl Server {
             ("GET", ["boards", mission]) => self.board(mission.parse().map_err(|_| (400, "a mission is a number".to_owned()))?),
             ("POST", ["runs"]) => self.upload(request),
             ("GET", ["runs", id]) => json(200, &self.status(id)?),
-            ("GET", ["runs", id, "replay"]) => self.replay(id, request),
-            ("POST", ["check", "next"]) => self.next_job(request),
-            ("POST", ["check", id]) => self.checked(id, request),
+            ("GET", ["runs", id, "replay"]) => self.replay(id),
             _ => Err((404, "there's no such thing in this API".into())),
         }
     }
@@ -127,11 +117,6 @@ impl Server {
 
     fn key<'a>(request: &Request<'a>) -> Result<&'a str, (u16, String)> {
         request.key.filter(|key| key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit())).ok_or((401, "a player's key is missing".into()))
-    }
-
-    fn is_checker(&self, request: &Request) -> bool {
-        // of the hashes, so how long it takes says nothing of the key
-        request.key.is_some_and(|key| !self.config.checker_key.is_empty() && crate::sha256(key) == crate::sha256(&self.config.checker_key))
     }
 
     fn set_name(&self, request: &Request) -> Handled {
@@ -164,15 +149,16 @@ impl Server {
         if request.body.len() > MAX_REPLAY {
             return Err((413, "the replay is too big".into()));
         }
-        let claim = pack::claim(request.body).map_err(|error| (400, error))?;
+        let (claim, checks) = pack::claim(request.body).map_err(|error| (400, error))?;
         if !self.config.rules.contains(&claim.rules) {
             return Err((422, "this server doesn't take runs of this version of the game".into()));
         }
+        let run = claim.run();
         let hash = {
             use sha2::Digest;
             crate::hex(&sha2::Sha256::digest(request.body))
         };
-        let db = self.db();
+        let mut db = self.db();
         // the same file again: how that one stands
         let same: Option<(String, i64)> = db.query_row("SELECT id, player FROM runs WHERE hash = ?1", [&hash], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(broken)?;
         if let Some((id, owner)) = same {
@@ -182,22 +168,34 @@ impl Server {
             drop(db);
             return json(200, &self.status(&id)?);
         }
-        // a lie here only keeps the player's own run off the board
-        let best: Option<(u32, f64)> = db
-            .query_row("SELECT score, seconds FROM runs WHERE player = ?1 AND mission = ?2 AND character = ?3 AND status = 'valid'", params![player, claim.mission, claim.character], |row| Ok((row.get(0)?, row.get(1)?)))
+        let id = crate::random_key()[..16].to_owned();
+        if let Some(reason) = score::jump(&checks, run.score, self.config.most_points_a_second) {
+            db.execute("INSERT INTO runs (id, player, status, reason, uploaded, hash) VALUES (?1, ?2, 'rejected', ?3, ?4, ?5)", params![id, player, reason, now(), hash]).map_err(broken)?;
+            return json(200, &RunStatus { id, status: Status::Rejected, reason: Some(reason), run: None });
+        }
+        let best: Option<(String, u32, f64)> = db
+            .query_row("SELECT id, score, seconds FROM runs WHERE player = ?1 AND mission = ?2 AND character = ?3 AND status = 'valid'", params![player, run.mission, run.character], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()
             .map_err(broken)?;
-        if best.is_some_and(|best| !better((claim.score, f64::from(claim.seconds)), best)) {
+        if best.as_ref().is_some_and(|(_, score, seconds)| !better((run.score, f64::from(run.seconds)), (*score, *seconds))) {
             return json(200, &RunStatus { id: String::new(), status: Status::NotBetter, reason: None, run: None });
         }
-        let waiting = |whose: &str| db.query_row(&format!("SELECT COUNT(*) FROM runs WHERE status = 'pending' {whose}"), [], |row| row.get::<_, u32>(0)).map_err(broken);
-        if waiting(&format!("AND player = {player}"))? >= self.config.waiting_per_player || waiting("")? >= self.config.waiting {
-            return Err((429, "too many runs are waiting to be checked, try again later".into()));
-        }
-        let id = crate::random_key()[..16].to_owned();
         std::fs::write(self.file(&id), request.body).map_err(broken)?;
-        db.execute("INSERT INTO runs (id, player, status, uploaded, hash) VALUES (?1, ?2, 'pending', ?3, ?4)", params![id, player, now(), hash]).map_err(broken)?;
-        json(202, &RunStatus { id, status: Status::Pending, reason: None, run: None })
+        let deal = db.transaction().map_err(broken)?;
+        if let Some((old, ..)) = &best {
+            deal.execute("UPDATE runs SET status = 'beaten' WHERE id = ?1", [old]).map_err(broken)?;
+        }
+        let text = serde_json::to_string(&run).map_err(broken)?;
+        deal.execute(
+            "INSERT INTO runs (id, player, status, uploaded, hash, mission, character, score, seconds, run) VALUES (?1, ?2, 'valid', ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, player, now(), hash, run.mission, run.character, run.score, f64::from(run.seconds), text],
+        )
+        .map_err(broken)?;
+        deal.commit().map_err(broken)?;
+        if let Some((old, ..)) = best {
+            let _ = std::fs::remove_file(self.file(&old));
+        }
+        json(201, &RunStatus { id, status: Status::Valid, reason: None, run: Some(run) })
     }
 
     fn file(&self, id: &str) -> PathBuf {
@@ -210,10 +208,9 @@ impl Server {
         Ok(RunStatus { id: id.to_owned(), status: Status::of(&status).ok_or_else(|| broken("a status it doesn't know"))?, reason, run: run.and_then(|run| serde_json::from_str(&run).ok()) })
     }
 
-    /// anyone may watch what's on the board; what's still to be checked is the checker's
-    fn replay(&self, id: &str, request: &Request) -> Handled {
-        let status = self.status(id)?.status;
-        if status != Status::Valid && !(status == Status::Pending && self.is_checker(request)) {
+    /// anyone may watch what's on the board
+    fn replay(&self, id: &str) -> Handled {
+        if self.status(id)?.status != Status::Valid {
             return Err((404, "there's no replay of that run here".into()));
         }
         Ok(Answer { status: 200, body: std::fs::read(self.file(id)).map_err(broken)?, json: false })
@@ -238,70 +235,6 @@ impl Server {
             entries.push(Entry { rank, id, player, uploaded, run });
         }
         json(200, &Board { mission, entries })
-    }
-
-    fn next_job(&self, request: &Request) -> Handled {
-        if !self.is_checker(request) {
-            return Err((401, "that's for the checker".into()));
-        }
-        let db = self.db();
-        let id: Option<String> = db.query_row("SELECT id FROM runs WHERE status = 'pending' AND (taken IS NULL OR taken < ?1) ORDER BY tries, uploaded LIMIT 1", [now() - LEASE], |row| row.get(0)).optional().map_err(broken)?;
-        if let Some(id) = &id {
-            db.execute("UPDATE runs SET taken = ?1 WHERE id = ?2", params![now(), id]).map_err(broken)?;
-        }
-        json(200, &id.map(|id| Job { id }))
-    }
-
-    fn checked(&self, id: &str, request: &Request) -> Handled {
-        if !self.is_checker(request) {
-            return Err((401, "that's for the checker".into()));
-        }
-        let outcome: Outcome = serde_json::from_slice(request.body).map_err(|error| (400, error.to_string()))?;
-        let mut db = self.db();
-        let deal = db.transaction().map_err(broken)?;
-        let player: Option<i64> = deal.query_row("SELECT player FROM runs WHERE id = ?1 AND status = 'pending'", [id], |row| row.get(0)).optional().map_err(broken)?;
-        let player = player.ok_or((409, "that run isn't waiting to be checked".to_owned()))?;
-        let mut unneeded = Vec::new();
-        match outcome {
-            Outcome::Valid { run } => {
-                let text = serde_json::to_string(&run).map_err(broken)?;
-                let best: Option<(String, u32, f64)> = deal
-                    .query_row("SELECT id, score, seconds FROM runs WHERE player = ?1 AND mission = ?2 AND character = ?3 AND status = 'valid'", params![player, run.mission, run.character], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-                    .optional()
-                    .map_err(broken)?;
-                let wins = best.as_ref().is_none_or(|(_, score, seconds)| better((run.score, f64::from(run.seconds)), (*score, *seconds)));
-                let status = if wins { Status::Valid } else { Status::Beaten };
-                if let Some((old, ..)) = best.filter(|_| wins) {
-                    deal.execute("UPDATE runs SET status = 'beaten' WHERE id = ?1", [&old]).map_err(broken)?;
-                    unneeded.push(old);
-                }
-                if !wins {
-                    unneeded.push(id.to_owned());
-                }
-                deal.execute(
-                    "UPDATE runs SET status = ?1, mission = ?2, character = ?3, score = ?4, seconds = ?5, run = ?6, reason = NULL WHERE id = ?7",
-                    params![status.word(), run.mission, run.character, run.score, f64::from(run.seconds), text, id],
-                )
-                .map_err(broken)?;
-            }
-            Outcome::Rejected { reason } => {
-                deal.execute("UPDATE runs SET status = 'rejected', reason = ?1 WHERE id = ?2", params![reason, id]).map_err(broken)?;
-                unneeded.push(id.to_owned());
-            }
-            Outcome::Failed { reason } => {
-                log::warn!("{id} couldn't be checked: {reason}");
-                deal.execute("UPDATE runs SET tries = tries + 1, taken = NULL, reason = ?1 WHERE id = ?2", params![reason, id]).map_err(broken)?;
-                if deal.execute("UPDATE runs SET status = 'rejected', reason = 'it could not be checked: ' || reason WHERE id = ?1 AND tries >= ?2", params![id, TRIES]).map_err(broken)? > 0 {
-                    unneeded.push(id.to_owned());
-                }
-            }
-        }
-        deal.commit().map_err(broken)?;
-        drop(db);
-        for id in unneeded {
-            let _ = std::fs::remove_file(self.file(&id));
-        }
-        json(200, &self.status(id)?)
     }
 
     /// takes a run off the boards, for the host
@@ -380,7 +313,7 @@ mod tests {
         fn new(name: &str) -> Test {
             let dir = std::env::temp_dir().join(format!("mercs-server-{}-{name}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
-            let server = Server::open(&dir, Config { checker_key: "checker".into(), ..Default::default() }).unwrap();
+            let server = Server::open(&dir, Config::default()).unwrap();
             let test = Test { server, dir };
             assert_eq!(test.name(1, "Chuddling").0, 200);
             assert_eq!(test.name(2, "Mercenary").0, 200);
@@ -396,23 +329,17 @@ mod tests {
             self.ask("PUT", "/api/v1/me", Some(&key(player)), &serde_json::to_vec(&Player { name: name.into() }).unwrap())
         }
 
-        fn upload(&self, player: u8, character: &str, score: u32) -> (u16, serde_json::Value) {
-            let dir = pack::tests::folder(&format!("{}-{player}-{character}-{score}", self.dir.file_name().unwrap().to_string_lossy()), character, score);
+        fn upload(&self, player: u8, character: &str, score: u32, seconds: f32) -> (u16, serde_json::Value) {
+            let dir = pack::tests::folder(&format!("{}-{player}-{character}-{score}", self.dir.file_name().unwrap().to_string_lossy()), character, score, seconds);
             let packed = pack::pack(&dir).unwrap();
             std::fs::remove_dir_all(dir).unwrap();
             self.ask("POST", "/api/v1/runs", Some(&key(player)), &packed)
         }
 
-        fn check(&self, outcome: impl Fn() -> Outcome) -> serde_json::Value {
-            let (_, job) = self.ask("POST", "/api/v1/check/next", Some("checker"), b"");
-            let id = job["id"].as_str().expect("a run waits").to_owned();
-            self.ask("POST", &format!("/api/v1/check/{id}"), Some("checker"), &serde_json::to_vec(&outcome()).unwrap()).1
-        }
-
-        fn valid(&self, player: u8, character: &str, score: u32, seconds: f32) -> serde_json::Value {
-            assert_eq!(self.upload(player, character, score).0, 202);
-            let character = crate::client::without_costume(character).to_owned();
-            self.check(|| Outcome::Valid { run: Run { mission: 768, character: character.clone(), score, seconds, ..Default::default() } })
+        fn valid(&self, player: u8, character: &str, score: u32, seconds: f32) -> String {
+            let (status, run) = self.upload(player, character, score, seconds);
+            assert_eq!((status, run["status"].as_str()), (201, Some("valid")));
+            run["id"].as_str().unwrap().to_owned()
         }
 
         fn board(&self) -> Vec<(u32, String, String, u32)> {
@@ -434,18 +361,26 @@ mod tests {
         assert_eq!(test.board(), [line(1, "Chuddling", "Chris", 5000), line(2, "Mercenary", "Chris", 4500), line(3, "Chuddling", "Rebecca", 4000)]);
         // a costume is the same character, and only a better run changes the entry
         test.valid(1, "RebeccaCos2", 6000, 100.0);
-        assert_eq!(test.upload(1, "Rebecca", 5999).1["status"], "not_better");
+        assert_eq!(test.upload(1, "Rebecca", 5999, 90.0).1["status"], "not_better");
         assert_eq!(test.board()[0], line(1, "Chuddling", "Rebecca", 6000));
         assert_eq!(test.board().len(), 3);
+        // a beaten run's replay isn't kept
+        assert_eq!(std::fs::read_dir(test.dir.join("replays")).unwrap().count(), 3);
     }
 
     #[test]
-    fn the_checkers_numbers_count() {
-        let test = Test::new("numbers");
-        assert_eq!(test.upload(1, "Chris", 999_999).0, 202);
-        assert_eq!(test.board(), []);
-        let status = test.check(|| Outcome::Rejected { reason: "the score was changed".into() });
-        assert_eq!((status["status"].as_str(), status["reason"].as_str()), (Some("rejected"), Some("the score was changed")));
+    fn a_jump_is_turned_down() {
+        let test = Test::new("jump");
+        let dir = pack::tests::folder(&format!("jump-{}", std::process::id()), "Chris", 9000, 100.0);
+        std::fs::write(dir.join("checks.txt"), "60: 1.0 9.0 400 0.0 0.0 0.0 0\n120: 2.0 8.0 99999 0.0 0.0 0.0 0\nend: - 99999 0\n").unwrap();
+        let meta = std::fs::read_to_string(dir.join("meta.toml")).unwrap().replace("9000", "99999");
+        std::fs::write(dir.join("meta.toml"), meta).unwrap();
+        let packed = pack::pack(&dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        for _ in 0..2 {
+            let (_, run) = test.ask("POST", "/api/v1/runs", Some(&key(1)), &packed);
+            assert_eq!((run["status"].as_str(), run["reason"].as_str()), (Some("rejected"), Some("the score jumps by 99599 points at 0:02")));
+        }
         assert_eq!(test.board(), []);
         assert_eq!(std::fs::read_dir(test.dir.join("replays")).unwrap().count(), 0);
     }
@@ -463,27 +398,22 @@ mod tests {
         let test = Test::new("keys");
         assert_eq!(test.name(3, "chuddling").0, 409);
         assert_eq!(test.name(3, "  ").0, 400);
-        assert_eq!(test.upload(3, "Chris", 1).0, 401);
-        assert_eq!(test.ask("POST", "/api/v1/check/next", Some(&key(1)), b"").0, 401);
+        assert_eq!(test.upload(3, "Chris", 1, 1.0).0, 401);
         assert_eq!(test.ask("POST", "/api/v1/runs", Some(&key(1)), b"nonsense").0, 400);
         test.valid(1, "Chris", 5000, 100.0);
         // someone else's replay sent as one's own
-        assert_eq!(test.upload(2, "Chris", 5000).0, 409);
+        assert_eq!(test.upload(2, "Chris", 5000, 100.0).0, 409);
         assert!(test.server.ban("Chuddling", true).unwrap());
-        assert_eq!((test.board(), test.upload(1, "Jill", 1).0), (vec![], 403));
+        assert_eq!((test.board(), test.upload(1, "Jill", 1, 1.0).0), (vec![], 403));
     }
 
     #[test]
-    fn replays_show_once_valid() {
+    fn replays_show_while_on_the_board() {
         let test = Test::new("shown");
-        let id = test.upload(1, "Chris", 5000).1["id"].as_str().unwrap().to_owned();
+        let id = test.valid(1, "Chris", 5000, 100.0);
         let path = format!("/api/v1/runs/{id}/replay");
-        assert_eq!(test.ask("GET", &path, None, b"").0, 404);
-        assert_eq!(test.ask("GET", &path, Some("checker"), b"").0, 200);
-        // a check that fails is tried again, then the run's turned down
-        for _ in 0..TRIES {
-            test.check(|| Outcome::Failed { reason: "no game".into() });
-        }
-        assert_eq!(test.ask("GET", &format!("/api/v1/runs/{id}"), None, b"").1["status"], "rejected");
+        assert_eq!(test.ask("GET", &path, None, b"").0, 200);
+        assert!(test.server.remove(&id).unwrap());
+        assert_eq!((test.ask("GET", &path, None, b"").0, test.board()), (404, vec![]));
     }
 }

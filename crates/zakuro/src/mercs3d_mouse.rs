@@ -348,7 +348,8 @@ impl MouseKeyboard {
     }
 
     /// a frame in a match: the keys and the mouse into the input, the turning and the aim written. `look_free` is
-    /// false while the right stick looks around (the gamepad's look then). `dpad_prompts`: the prompts ask for the D-pad
+    /// false while the right stick looks around (the gamepad's look then). `dpad_prompts`: the prompts ask for the D-pad.
+    /// `system_maths`: an old replay's, see controls::turn_player
     pub fn step(
         &mut self,
         system: &mut System,
@@ -358,6 +359,7 @@ impl MouseKeyboard {
         dpad_prompts: bool,
         look_free: bool,
         vertical_degrees: f32,
+        system_maths: bool,
     ) {
         self.active = true;
         if self.tapped.contains(&settings.bind(Action::Pause)) {
@@ -420,7 +422,7 @@ impl MouseKeyboard {
         if !aim_held {
             let x = right as i32 as f32 - left as i32 as f32;
             let y = up as i32 as f32 - back as i32 as f32;
-            let length = x.hypot(y);
+            let length = controls::length(x, y);
             if length > 0.0 {
                 input.circle_x = x / length;
                 input.circle_y = y / length;
@@ -465,7 +467,7 @@ impl MouseKeyboard {
             }
         }
         if aiming {
-            controls::turn_player(system, -(dx * aim).to_radians());
+            controls::turn_player(system, -(dx * aim).to_radians(), system_maths);
             if let Some(pitch) = controls::aim_pitch(system).filter(|_| dy != 0.0) {
                 // the gun and the aiming camera together, as far as the game lets the stick take them
                 let fallback = AIM_PITCH_LIMIT.to_radians();
@@ -473,7 +475,7 @@ impl MouseKeyboard {
                 controls::set_aim_pitch(system, (pitch + (dy * aim).to_radians()).clamp(low, high));
             }
         } else if player.is_some() {
-            controls::turn_player(system, -(dx * turn).to_radians());
+            controls::turn_player(system, -(dx * turn).to_radians(), system_maths);
         }
         if dx.abs() > 2.0 && player.is_some() {
             self.turned_to = controls::player_yaw(system);

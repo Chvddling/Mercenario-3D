@@ -258,16 +258,6 @@ impl Default for MercsSettings {
 }
 
 impl MercsSettings {
-    /// why a match played w/ these can't go on a leaderboard; what the sliders give is all fine
-    pub fn unfair(&self) -> Option<&'static str> {
-        if !self.sixty {
-            return Some("leaderboards are for matches at 60 fps");
-        }
-        let controls = &self.controls;
-        let in_reach = (30.0..=300.0).contains(&controls.aim_speed) && (0.05..=1.0).contains(&controls.look_smoothing) && (0.5..=3.0).contains(&controls.look_sensitivity);
-        (!in_reach).then_some("its control settings are beyond what the game offers")
-    }
-
     /// how the match is played, for a leaderboard to show
     pub fn setup(&self) -> Vec<String> {
         let mut setup = vec![if self.controls.type_b { "Type B" } else { "Type A" }.to_owned()];
@@ -279,6 +269,9 @@ impl MercsSettings {
         }
         if self.camera.custom {
             setup.push(format!("FOV {:.0}", self.camera.fov_standing));
+        }
+        if !self.sixty {
+            setup.push("30 fps".into());
         }
         setup
     }
@@ -737,7 +730,7 @@ impl Mercs {
         }
 
         // mouse and keyboard: the look is the mouse's while the right stick rests
-        let look_free = right_x.hypot(right_y) < 0.3;
+        let look_free = controls::length(right_x, right_y) < 0.3;
         if self.plays_mouse_keyboard() {
             // a diagnostic: mouse and keyboard play can't turn or aim a player it doesn't find
             if self.player_now.is_none() {
@@ -753,12 +746,13 @@ impl Mercs {
             }
             let mk = self.settings.mouse_keyboard.clone();
             let vertical = self.settings.camera.look_vertical;
-            self.mk.step(system, input, &mk, player, settings.dpad_prompts, look_free, vertical);
+            let system_maths = self.replays.playback.as_ref().is_some_and(|playback| playback.entry.meta.rules < 2);
+            self.mk.step(system, input, &mk, player, settings.dpad_prompts, look_free, vertical, system_maths);
         } else if self.mk.active {
             self.mk.stop(system);
         }
         let mouse_looks = self.mk.active && look_free;
-        let walk_stick = input.circle_x.hypot(input.circle_y);
+        let walk_stick = controls::length(input.circle_x, input.circle_y);
 
         // RE5's look around and aim start (controls::Re5Look): the stick's place is the view's angle, eased there
         // and back; when the gun comes up the player turns to where the camera looked

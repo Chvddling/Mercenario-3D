@@ -1,10 +1,10 @@
-//! talking to a server, for the game and the checker
+//! talking to a server, for the game
 
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
-use crate::{Board, Info, Job, Outcome, Player, Problem, RunStatus};
+use crate::{Board, Info, Player, Problem, RunStatus};
 
 /// a server, and who's talking to it
 #[derive(Clone, Debug)]
@@ -35,15 +35,12 @@ pub fn address(typed: &str) -> Option<String> {
 impl Client {
     /// a player's: each server gets another key made of the player's own, so one can't play them on another
     pub fn player(address: &str, secret: &str) -> Client {
-        Client::with_key(address, &crate::sha256(&format!("{secret} {}", address.to_ascii_lowercase())))
-    }
-
-    pub fn with_key(address: &str, key: &str) -> Client {
+        let key = crate::sha256(&format!("{secret} {}", address.to_ascii_lowercase()));
         // fails when there's one already, which is as good. (ring is deprecated there for having no post-quantum algorithms yet)
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(60))).http_status_as_error(false).build().into();
-        Client { base: format!("{address}/api/v1"), key: key.to_owned(), agent }
+        Client { base: format!("{address}/api/v1"), key, agent }
     }
 
     fn answer<T: DeserializeOwned>(answer: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<T, String> {
@@ -79,7 +76,7 @@ impl Client {
     }
 
     pub fn replay(&self, id: &str) -> Result<Vec<u8>, String> {
-        Client::bytes(self.agent.get(format!("{}/runs/{id}/replay", self.base)).header("Authorization", format!("Bearer {}", self.key)).call())
+        Client::bytes(self.agent.get(format!("{}/runs/{id}/replay", self.base)).call())
     }
 
     pub fn set_name(&self, name: &str) -> Result<Player, String> {
@@ -89,16 +86,6 @@ impl Client {
 
     pub fn upload(&self, packed: &[u8]) -> Result<RunStatus, String> {
         Client::answer(self.agent.post(format!("{}/runs", self.base)).header("Authorization", format!("Bearer {}", self.key)).send(packed))
-    }
-
-    /// the checker's: the next replay waiting
-    pub fn next_job(&self) -> Result<Option<Job>, String> {
-        Client::answer(self.agent.post(format!("{}/check/next", self.base)).header("Authorization", format!("Bearer {}", self.key)).send_empty())
-    }
-
-    pub fn checked(&self, id: &str, outcome: &Outcome) -> Result<RunStatus, String> {
-        let body = serde_json::to_vec(outcome).map_err(|error| error.to_string())?;
-        Client::answer(self.agent.post(format!("{}/check/{id}", self.base)).header("Authorization", format!("Bearer {}", self.key)).send(&body))
     }
 }
 

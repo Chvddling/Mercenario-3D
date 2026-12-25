@@ -7,7 +7,8 @@
 //! - inputs.txt, a line a frame: the frontend's input (buttons, sticks, touch, tilt) and mouse and keyboard play's
 //!   (actions held and pressed, the mouse's movement), b4 the Mercs remapping, so playing it back runs the same remap
 //! - settings-<frame>.toml, the Mercs settings from that frame on (they change how input turns into the game's)
-//! - checks.txt, how the match stood every second, for playback to tell when it isn't the same match any more
+//! - checks.txt, how the match stood every second and the score it ended on, for playback to tell when it isn't the
+//!   same match any more, and leaderboards to see how the score climbed (mercs_leaderboard::score)
 //! - meta.toml, what the list shows
 //!
 //! It plays the same on any computer since the game's step is always the same length (mercs3d::set_sixty's `steady`).
@@ -26,7 +27,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use serde::{Deserialize, Serialize};
-use zakuro_core::mercs3d::MatchInfo;
+use zakuro_core::mercs3d::{Loadout, MatchInfo};
 use zakuro_core::services::hid::{InputState, PadState};
 use zakuro_core::state::lean::{self, GameFiles};
 
@@ -72,6 +73,10 @@ pub struct ReplayMeta {
     /// enemies routed and the longest combo, as the results show them
     pub routed: u32,
     pub max_combo: u32,
+    /// what the player took along and how it was played, for leaderboards to show
+    pub weapon_set: u32,
+    pub skills: Vec<(i8, u32)>,
+    pub setup: Vec<String>,
     /// the leaderboards' number for how matches play out in this build (mercs_leaderboard::RULES)
     pub rules: u32,
 }
@@ -173,12 +178,14 @@ impl Frame {
     }
 }
 
-/// how the match stands: its clocks, score and where the player is, to the last bit
+/// how the match stands: its clocks, score, where the player is, to the last bit, and the running combo's points;
+/// w/o a player, on the results, the score alone
 fn check(system: &mut zakuro_core::System) -> String {
     let info = zakuro_core::mercs3d::match_info(system);
     let place = zakuro_core::mercs3d::player_position(system);
     match (info, place) {
-        (Some(info), Some([x, y, z])) => format!("{:?} {:?} {} {x:?} {y:?} {z:?}", info.elapsed, info.time_left, info.score),
+        (Some(info), Some([x, y, z])) => format!("{:?} {:?} {} {x:?} {y:?} {z:?} {}", info.elapsed, info.time_left, info.score, info.combo_score),
+        (Some(info), None) => format!("- {} {}", info.score, info.combo_score),
         _ => "-".into(),
     }
 }
@@ -196,13 +203,16 @@ pub struct Recording {
     checks: String,
     /// how the match stood last
     pub info: MatchInfo,
+    loadout: Loadout,
+    /// of the settings it started w/
+    setup: Vec<String>,
     /// the frame the results screen showed at
     results_at: Option<u64>,
     kept: bool,
 }
 
 impl Recording {
-    fn start(root: &Path, state: Vec<u8>, game: GameFiles) -> std::io::Result<Recording> {
+    fn start(root: &Path, state: Vec<u8>, game: GameFiles, loadout: Loadout) -> std::io::Result<Recording> {
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
         let dir = root.join(format!("{RECORDING_PREFIX}{stamp}"));
         std::fs::create_dir_all(&dir)?;
@@ -218,11 +228,14 @@ impl Recording {
             log::info!("replay: the start takes {} KB, {stats:?}, made in {:.1} s", start.len() / 1024, begun.elapsed().as_secs_f32());
             std::fs::write(path, start).map_err(|error| error.to_string())
         });
-        Ok(Recording { dir, out: Some(out), frames: 0, settings: None, writing: Some(writing), dropped, checks: String::new(), info: MatchInfo::default(), results_at: None, kept: false })
+        Ok(Recording { dir, out: Some(out), frames: 0, settings: None, writing: Some(writing), dropped, checks: String::new(), info: MatchInfo::default(), loadout, setup: Vec::new(), results_at: None, kept: false })
     }
 
     /// the input of the frame about to run, w/ the settings it runs under
     fn record(&mut self, frame: &Frame, settings: &MercsSettings) {
+        if self.settings.is_none() {
+            self.setup = settings.setup();
+        }
         if self.settings.as_ref() != Some(settings) {
             let path = self.dir.join(format!("settings-{}.toml", self.frames));
             if let Err(error) = toml::to_string(settings).map_err(|e| e.to_string()).and_then(|text| std::fs::write(path, text).map_err(|e| e.to_string())) {
@@ -247,6 +260,7 @@ impl Recording {
         if let Some(writing) = self.writing.take() {
             writing.join().map_err(|_| "the start state's writer failed".to_owned())??;
         }
+        self.checks.push_str(&format!("end: - {} 0\n", self.info.score));
         std::fs::write(self.dir.join(CHECKS), &self.checks).map_err(|e| e.to_string())?;
         let meta = ReplayMeta {
             name: String::new(),
@@ -262,6 +276,9 @@ impl Recording {
             steady: true,
             routed: self.info.kills,
             max_combo: self.info.max_combo,
+            weapon_set: self.loadout.weapon_set,
+            skills: self.loadout.skills.to_vec(),
+            setup: self.setup.clone(),
             rules: mercs_leaderboard::RULES,
         };
         std::fs::write(self.dir.join("meta.toml"), toml::to_string(&meta).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -408,10 +425,6 @@ impl Playback {
         self.seek_to = Some(frame.min(self.frames()));
     }
 
-    pub fn all_settings(&self) -> impl Iterator<Item = &MercsSettings> {
-        self.settings.iter().map(|(_, settings)| settings)
-    }
-
     /// the settings a frame plays under
     fn settings_at(&self, frame: u64) -> Option<&MercsSettings> {
         self.settings.iter().rev().find(|(from, _)| *from <= frame).map(|(_, s)| s)
@@ -515,7 +528,10 @@ impl Replays {
                 playback.checked_at = playback.at;
                 if let Some(recorded) = playback.checks.get(&playback.at) {
                     let now = check(system);
-                    playback.wrong_checks = if now == *recorded { 0 } else { playback.wrong_checks + 1 };
+                    log::debug!("replay: {}: {now}", playback.at);
+                    // the first replays' checks end sooner
+                    let same = now.strip_prefix(recorded.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with(' '));
+                    playback.wrong_checks = if same { 0 } else { playback.wrong_checks + 1 };
                     if playback.wrong_checks >= WRONG_CHECKS && playback.drifted.is_none() {
                         let since = playback.at - u64::from(WRONG_CHECKS - 1) * CHECK_EVERY;
                         log::warn!("replay: not the match recorded any more since frame {since}: {now} now, {recorded} then");
@@ -605,7 +621,7 @@ impl Replays {
             }
         };
         let Some(game) = GameFiles::of(system) else { return false };
-        match Recording::start(&root, state, game) {
+        match Recording::start(&root, state, game, zakuro_core::mercs3d::loadout(system).unwrap_or_default()) {
             Ok(recording) => {
                 log::info!("replay: recording the match");
                 self.recording = Some(recording);

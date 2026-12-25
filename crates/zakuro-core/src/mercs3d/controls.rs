@@ -225,11 +225,6 @@ pub fn set_look_angles(system: &mut crate::System, on: bool, pitch: f32, yaw: f3
     write_code(&mut mem, LOOK_FLAG, on as u32);
 }
 
-/// the words in the game's program these functions write by the player's settings
-pub fn own_words() -> impl Iterator<Item = u32> {
-    [FOV_SCALE, LOOK_FLAG, LOOK_PITCH, LOOK_YAW, MELEE_FLAG, QTE_FLAG].into_iter().chain(ANIMATION_LOD)
-}
-
 /// the aim speed, 1 the game's own: the aim curve's outputs, over a curve that's still the analog aim patch's line
 pub fn set_aim_speed(system: &mut crate::System, speed: f32) {
     let mut mem = Mem(system);
@@ -450,7 +445,7 @@ impl Remap {
             // and a "turbo" that adds the other half while the stick's all the way out (+3 a second, -4 letting off)
             let dead = |axis: f32| if axis.abs() <= 0.1 { 0.0 } else { axis.signum() * ((axis.abs() - 0.1) / 0.9).min(1.0) };
             let (x, y) = (dead(input.circle_x), dead(input.circle_y));
-            let length = x.hypot(y);
+            let length = length(x, y);
             let push = length.min(1.0);
             let step = 1.0 / 60.0;
             self.turbo = (self.turbo + if push >= 0.95 { 3.0 * step } else { -4.0 * step }).clamp(0.0, 1.0);
@@ -464,7 +459,7 @@ impl Remap {
         } else if aiming {
             self.turbo = 0.0;
             let (x, y) = (input.circle_x, input.circle_y);
-            let length = x.hypot(y);
+            let length = length(x, y);
             let dead = settings.aim_deadzone.clamp(0.0, 0.95);
             let scaled = if length <= dead { 0.0 } else { ((length - dead) / (1.0 - dead)).min(1.0) };
             let (x, y) = if length > 0.0 { (x / length * scaled, y / length * scaled) } else { (0.0, 0.0) };
@@ -487,20 +482,38 @@ const PLAYER_FACING_W: u32 = 0x5C;
 
 /// the local player's heading in radians (0 = +z), from its facing quaternion
 pub fn player_yaw(system: &mut crate::System) -> Option<f32> {
-    let mut mem = Mem(system);
-    let player = local_player(&mut mem)?;
-    let (y, w) = (mem.f32(player + PLAYER_FACING_Y)?, mem.f32(player + PLAYER_FACING_W)?);
-    Some(2.0 * y.atan2(w))
+    let (_, y, w) = facing(&mut Mem(system))?;
+    Some(2.0 * libm::atan2f(y, w))
+}
+
+fn facing(mem: &mut Mem) -> Option<(u32, f32, f32)> {
+    let player = local_player(mem)?;
+    Some((player, mem.f32(player + PLAYER_FACING_Y)?, mem.f32(player + PLAYER_FACING_W)?))
+}
+
+/// how far a stick is out. like all maths whose outcome reaches the game it's the same on every system, and a replay
+/// plays the same w/ it: a square root is exact everywhere, the systems' own hypot, sin or atan2 round their own ways
+pub fn length(x: f32, y: f32) -> f32 {
+    (f64::from(x) * f64::from(x) + f64::from(y) * f64::from(y)).sqrt() as f32
 }
 
 /// turns the local player by this many radians, its facing quaternion rewritten (the game builds the rest from it)
-pub fn turn_player(system: &mut crate::System, radians: f32) -> bool {
-    let Some(yaw) = player_yaw(system) else { return false };
+/// `system_maths`: as replays from before RULES 2 were played, every frame and w/ the system's own maths, which only
+/// systems of the same kind agree on
+pub fn turn_player(system: &mut crate::System, radians: f32, system_maths: bool) -> bool {
     let mut mem = Mem(system);
-    let Some(player) = local_player(&mut mem) else { return false };
-    let yaw = yaw + radians;
-    write(&mut mem, player + PLAYER_FACING_Y, (yaw / 2.0).sin());
-    write(&mut mem, player + PLAYER_FACING_W, (yaw / 2.0).cos());
+    let Some((player, y, w)) = facing(&mut mem) else { return false };
+    let (sin, cos) = if system_maths {
+        let half = (2.0 * y.atan2(w) + radians) / 2.0;
+        (half.sin(), half.cos())
+    } else if radians == 0.0 {
+        return true;
+    } else {
+        let half = (2.0 * libm::atan2f(y, w) + radians) / 2.0;
+        (libm::sinf(half), libm::cosf(half))
+    };
+    write(&mut mem, player + PLAYER_FACING_Y, sin);
+    write(&mut mem, player + PLAYER_FACING_W, cos);
     true
 }
 

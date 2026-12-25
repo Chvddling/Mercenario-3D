@@ -205,6 +205,8 @@ pub struct MatchInfo {
     pub character: String,
     /// mScore: a combo's points come in when it ends, and as the results show the game adds 1000 for each second left
     pub score: u32,
+    /// mComboScore, what the running combo is worth so far
+    pub combo_score: u32,
     /// enemies routed, the number the results screen shows
     pub kills: u32,
     pub max_combo: u32,
@@ -243,6 +245,7 @@ pub fn match_info(system: &mut crate::System) -> Option<MatchInfo> {
         stage,
         character,
         score: mem.u32(mission + 0x7C)?,
+        combo_score: mem.u32(mission + 0x80)?,
         kills: enemies_routed(&mut mem).unwrap_or(0),
         max_combo: mem.u32(mission + 0x90)?,
         time_left: mem.f32(mission + 0x68)?,
@@ -290,40 +293,6 @@ pub fn loadout(system: &mut crate::System) -> Option<Loadout> {
         *skill = (mem.u32(at)? as i8, mem.u32(at + 4)?);
     }
     Some(Loadout { weapon_set, skills })
-}
-
-/// the game's program as it is in memory, for telling whether another state's is the same
-pub fn program(system: &mut crate::System) -> Vec<u32> {
-    (PROGRAM.start..PROGRAM.end).step_by(4).map(|at| if system.memory.is_readable(at, 4) { system.memory.peek32(at) } else { 0 }).collect()
-}
-
-/// its code and constants
-const PROGRAM: std::ops::Range<u32> = 0x0010_0000..0x008A_A000;
-
-/// what's wrong w/ a match's start for a leaderboard, none when it's as the game itself starts one. `program` is the
-/// game's own, w/ this build's patches (see `program`)
-pub fn unfair_start(system: &mut crate::System, program: &[u32]) -> Option<String> {
-    let now = self::program(system);
-    let changed = now.iter().zip(program).enumerate().filter(|(_, (now, own))| now != own).map(|(index, _)| PROGRAM.start + index as u32 * 4);
-    if let Some(at) = changed.into_iter().find(|at| !controls::own_words().any(|own| own == *at)) {
-        log::info!("the program differs at {at:08X}");
-        return Some("the game's program was changed".into());
-    }
-    let Some(info) = match_info(system) else { return Some("it doesn't start in a match".into()) };
-    if info.elapsed > 1.0 || info.score != 0 || info.kills != 0 || info.max_combo != 0 {
-        return Some("it doesn't start at the start of a match".into());
-    }
-    let mut mem = mem::Mem(system);
-    let limit = mem.ptr(S_MISSION).and_then(|mission| mem.any_ptr(mission + 0x58)).and_then(|own| mem.f32(own + 0x64));
-    if limit.is_none_or(|limit| info.time_left > limit + 0.01) {
-        return Some(format!("the match starts with {:.0} seconds, the mission has {:.0}", info.time_left, limit.unwrap_or(0.0)));
-    }
-    let Some(player) = local_player(&mut mem) else { return Some("there's no player".into()) };
-    let health = [0xCC4, 0xCC8, 0xCCC].map(|at| mem.f32(player + at).unwrap_or(0.0));
-    if health != [1000.0; 3] {
-        return Some(format!("the character starts with {:.0} of {:.0} health, not 1000", health[0], health[2]));
-    }
-    None
 }
 
 /// a match's pause menu is up

@@ -8,21 +8,47 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::Run;
+
 const MAGIC: &[u8; 8] = b"MERCSRPL";
 const VERSION: u32 = 1;
 const MOST_FILES: usize = 5000;
 const MOST_BYTES: u64 = 96 << 20;
 
-/// what the player says of the run: which board it's for, and to spare the checker a run that wouldn't count anyway
+/// the replay's meta.toml: the run as the player's game saw it end
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Claim {
     pub character: String,
     pub mission: u32,
+    pub stage: Option<u32>,
     pub score: u32,
     pub seconds: f32,
-    pub frames: u64,
+    pub routed: u32,
+    pub max_combo: u32,
+    pub weapon_set: u32,
+    pub skills: Vec<(i8, u32)>,
+    pub setup: Vec<String>,
     pub rules: u32,
+}
+
+impl Claim {
+    pub fn run(self) -> Run {
+        let character = crate::client::without_costume(&self.character).to_owned();
+        Run {
+            mission: self.mission,
+            stage: self.stage,
+            costume: character != self.character,
+            character,
+            score: self.score,
+            seconds: self.seconds,
+            routed: self.routed,
+            max_combo: self.max_combo,
+            weapon_set: self.weapon_set,
+            skills: self.skills,
+            setup: self.setup,
+        }
+    }
 }
 
 pub fn is_replay_file(name: &str) -> bool {
@@ -99,17 +125,17 @@ pub fn unpack(packed: &[u8], dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn claim(packed: &[u8]) -> Result<Claim, String> {
+/// what the replay says of itself, and its checks.txt
+pub fn claim(packed: &[u8]) -> Result<(Claim, String), String> {
     let files = files(packed)?;
-    for needed in ["start.lean", "inputs.txt", "checks.txt"] {
-        if !files.iter().any(|(name, _)| name == needed) {
-            return Err(format!("the replay has no {needed}"));
-        }
+    let text = |needed: &str| files.iter().find(|(name, _)| name == needed).map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned()).ok_or_else(|| format!("the replay has no {needed}"));
+    text("start.lean")?;
+    text("inputs.txt")?;
+    let claim: Claim = toml::from_str(&text("meta.toml")?).map_err(|error| format!("meta.toml: {error}"))?;
+    if claim.character.is_empty() || claim.character.len() > 40 || !claim.seconds.is_finite() || claim.skills.len() > 3 || claim.setup.len() > 12 || claim.setup.iter().any(|word| word.len() > 40) {
+        return Err("the replay's meta.toml isn't the game's".into());
     }
-    let (_, meta) = files.iter().find(|(name, _)| name == "meta.toml").ok_or("the replay has no meta.toml")?;
-    let mut claim: Claim = toml::from_str(&String::from_utf8_lossy(meta)).map_err(|error| format!("meta.toml: {error}"))?;
-    claim.character = crate::client::without_costume(&claim.character).to_owned();
-    Ok(claim)
+    Ok((claim, text("checks.txt")?))
 }
 
 #[cfg(test)]
@@ -117,26 +143,29 @@ pub(crate) mod tests {
     use super::*;
 
     /// a made up replay folder
-    pub fn folder(name: &str, character: &str, score: u32) -> std::path::PathBuf {
+    pub fn folder(name: &str, character: &str, score: u32, seconds: f32) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("mercs-pack-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for (file, text) in [("start.lean", "start"), ("inputs.txt", "0"), ("checks.txt", ""), ("settings-0.toml", "sixty = true"), ("secret.txt", "mine")] {
+        // 1000 points a second
+        let checks: String = (1..=score / 1000).map(|n| format!("{}: {n}.0 {n}.0 {} 0.0 0.0 0.0 0\n", n * 60, n * 1000)).chain([format!("end: - {score} 0\n")]).collect();
+        for (file, text) in [("start.lean", "start"), ("inputs.txt", "0"), ("checks.txt", checks.as_str()), ("settings-0.toml", "sixty = true"), ("secret.txt", "mine")] {
             std::fs::write(dir.join(file), text).unwrap();
         }
-        std::fs::write(dir.join("meta.toml"), format!("name = \"my run\"\nnote = \"private\"\ncharacter = \"{character}\"\nmission = 768\nscore = {score}\nseconds = 100.5\nframes = 1\nrules = 1\n")).unwrap();
+        std::fs::write(dir.join("meta.toml"), format!("name = \"my run\"\nnote = \"private\"\ncharacter = \"{character}\"\nmission = 768\nscore = {score}\nseconds = {seconds:?}\nrouted = 7\nskills = [[24, 2], [-1, 0]]\nrules = 2\n")).unwrap();
         dir
     }
 
     #[test]
     fn only_a_replays_files_travel() {
-        let dir = folder("travel", "RebeccaCos2", 2020);
+        let dir = folder("travel", "RebeccaCos2", 2020, 100.5);
         let packed = pack(&dir).unwrap();
         let back = dir.with_extension("back");
         unpack(&packed, &back).unwrap();
         assert!(!back.join("secret.txt").exists());
         assert!(!std::fs::read_to_string(back.join("meta.toml")).unwrap().contains("private"));
-        assert_eq!(claim(&packed).unwrap(), Claim { character: "Rebecca".into(), mission: 768, score: 2020, seconds: 100.5, frames: 1, rules: 1 });
+        let run = claim(&packed).unwrap().0.run();
+        assert_eq!(run, Run { character: "Rebecca".into(), costume: true, mission: 768, score: 2020, seconds: 100.5, routed: 7, skills: vec![(24, 2), (-1, 0)], ..Default::default() });
         for dir in [dir, back] {
             std::fs::remove_dir_all(dir).unwrap();
         }

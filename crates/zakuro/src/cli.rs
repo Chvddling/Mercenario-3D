@@ -60,7 +60,7 @@ options:
   (Esc opens the menu over a game, F1 pauses, F11 goes fullscreen)
   --headless <frames>              run without a window and print a report
   --check-replay <folder>          play a Mercenaries 3D replay without a window and
-                                   print what it comes to, for a leaderboard
+                                   tell whether it's the match that was recorded
   --new3ds                         emulate a New 3DS
   --profile                        collect a sampling profile and print it
   --recompiled <path>              run code 3dsrecomp built for the title, a
