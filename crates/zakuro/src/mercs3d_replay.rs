@@ -7,8 +7,7 @@
 //! - inputs.txt, a line a frame: the frontend's input (buttons, sticks, touch, tilt) and mouse and keyboard play's
 //!   (actions held and pressed, the mouse's movement), b4 the Mercs remapping, so playing it back runs the same remap
 //! - settings-<frame>.toml, the Mercs settings from that frame on (they change how input turns into the game's)
-//! - checks.txt, how the match stood every second and the score it ended on, for playback to tell when it isn't the
-//!   same match any more, and leaderboards to see how the score climbed (mercs_leaderboard::score)
+//! - checks.txt, how the match stood every second, for playback to tell when it isn't the same match any more
 //! - meta.toml, what the list shows
 //!
 //! It plays the same on any computer since the game's step is always the same length (mercs3d::set_sixty's `steady`).
@@ -260,7 +259,6 @@ impl Recording {
         if let Some(writing) = self.writing.take() {
             writing.join().map_err(|_| "the start state's writer failed".to_owned())??;
         }
-        self.checks.push_str(&format!("end: - {} 0\n", self.info.score));
         std::fs::write(self.dir.join(CHECKS), &self.checks).map_err(|e| e.to_string())?;
         let meta = ReplayMeta {
             name: String::new(),

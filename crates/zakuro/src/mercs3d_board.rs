@@ -52,12 +52,10 @@ impl Uploaded {
     }
 
     pub fn line(&self) -> String {
-        match (&self.run.status, &self.run.reason) {
-            (Status::Valid, _) => "On the leaderboard".into(),
-            (Status::Beaten | Status::NotBetter, _) => "Not on the leaderboard: you have a better run with this character".into(),
-            (Status::Rejected, Some(reason)) => format!("Turned down: {reason}"),
-            (Status::Rejected, None) => "Turned down".into(),
-            (Status::Removed, _) => "Taken off the leaderboard by its host".into(),
+        match self.run.status {
+            Status::Valid => "On the leaderboard".into(),
+            Status::Beaten | Status::NotBetter => "Not on the leaderboard: you have a better run with this character".into(),
+            Status::Removed => "Taken off the leaderboard by its host".into(),
         }
     }
 }

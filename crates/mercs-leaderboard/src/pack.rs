@@ -125,8 +125,8 @@ pub fn unpack(packed: &[u8], dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// what the replay says of itself, and its checks.txt
-pub fn claim(packed: &[u8]) -> Result<(Claim, String), String> {
+/// what the replay says of itself
+pub fn claim(packed: &[u8]) -> Result<Claim, String> {
     let files = files(packed)?;
     let text = |needed: &str| files.iter().find(|(name, _)| name == needed).map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned()).ok_or_else(|| format!("the replay has no {needed}"));
     text("start.lean")?;
@@ -135,7 +135,7 @@ pub fn claim(packed: &[u8]) -> Result<(Claim, String), String> {
     if claim.character.is_empty() || claim.character.len() > 40 || !claim.seconds.is_finite() || claim.skills.len() > 3 || claim.setup.len() > 12 || claim.setup.iter().any(|word| word.len() > 40) {
         return Err("the replay's meta.toml isn't the game's".into());
     }
-    Ok((claim, text("checks.txt")?))
+    Ok(claim)
 }
 
 #[cfg(test)]
@@ -147,9 +147,7 @@ pub(crate) mod tests {
         let dir = std::env::temp_dir().join(format!("mercs-pack-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // 1000 points a second
-        let checks: String = (1..=score / 1000).map(|n| format!("{}: {n}.0 {n}.0 {} 0.0 0.0 0.0 0\n", n * 60, n * 1000)).chain([format!("end: - {score} 0\n")]).collect();
-        for (file, text) in [("start.lean", "start"), ("inputs.txt", "0"), ("checks.txt", checks.as_str()), ("settings-0.toml", "sixty = true"), ("secret.txt", "mine")] {
+        for (file, text) in [("start.lean", "start"), ("inputs.txt", "0"), ("checks.txt", ""), ("settings-0.toml", "sixty = true"), ("secret.txt", "mine")] {
             std::fs::write(dir.join(file), text).unwrap();
         }
         std::fs::write(dir.join("meta.toml"), format!("name = \"my run\"\nnote = \"private\"\ncharacter = \"{character}\"\nmission = 768\nscore = {score}\nseconds = {seconds:?}\nrouted = 7\nskills = [[24, 2], [-1, 0]]\nrules = 2\n")).unwrap();
@@ -164,7 +162,7 @@ pub(crate) mod tests {
         unpack(&packed, &back).unwrap();
         assert!(!back.join("secret.txt").exists());
         assert!(!std::fs::read_to_string(back.join("meta.toml")).unwrap().contains("private"));
-        let run = claim(&packed).unwrap().0.run();
+        let run = claim(&packed).unwrap().run();
         assert_eq!(run, Run { character: "Rebecca".into(), costume: true, mission: 768, score: 2020, seconds: 100.5, routed: 7, skills: vec![(24, 2), (-1, 0)], ..Default::default() });
         for dir in [dir, back] {
             std::fs::remove_dir_all(dir).unwrap();

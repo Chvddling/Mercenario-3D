@@ -1,12 +1,11 @@
 //! what the game and the server share: the words of the API and the file a replay travels in
 //!
-//! The rules (docs/leaderboard.md): a run goes up w/ its replay, and is taken unless its score jumps (score.rs).
-//! Anything else is for people to see, watching the replay. A player has one entry per mission and character, the best
+//! The rules (docs/leaderboard.md): a run goes up w/ its replay, and cheats are for people to see, watching it.
+//! A player has one entry per mission and character, the best
 //! one; costumes and loadouts are no other entry.
 
 pub mod client;
 pub mod pack;
-pub mod score;
 #[cfg(feature = "server")]
 pub mod server;
 
@@ -53,7 +52,6 @@ pub enum Status {
     Valid,
     /// was valid, the player has a better one since
     Beaten,
-    Rejected,
     /// not kept: the player's entry is as good or better already
     NotBetter,
     /// the host took it down
@@ -65,14 +63,13 @@ impl Status {
         match self {
             Status::Valid => "valid",
             Status::Beaten => "beaten",
-            Status::Rejected => "rejected",
             Status::NotBetter => "not_better",
             Status::Removed => "removed",
         }
     }
 
     pub fn of(word: &str) -> Option<Status> {
-        [Status::Valid, Status::Beaten, Status::Rejected, Status::NotBetter, Status::Removed].into_iter().find(|status| status.word() == word)
+        [Status::Valid, Status::Beaten, Status::NotBetter, Status::Removed].into_iter().find(|status| status.word() == word)
     }
 }
 
@@ -97,8 +94,6 @@ pub struct RunStatus {
     /// empty when it wasn't kept
     pub id: String,
     pub status: Status,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<Run>,
 }

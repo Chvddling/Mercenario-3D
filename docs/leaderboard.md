@@ -5,13 +5,12 @@ Anyone can host a leaderboard. This page is for hosts, and for anyone writing th
 ## The rules
 
 1. **A run goes up with its replay**, for everyone to watch from the board. A replay plays the same on every PC.
-2. **The score has to climb like a match's score does.** A run whose score jumps is turned down by the server. That's the
-   only check it makes.
-3. **Everything else is for people to see.** Changed health, damage, weapons or time show when the replay is watched, and
-   so does a match that isn't the one recorded ("Not the match recorded since..."). The host can take such a run down.
-4. **One entry per mission and character.** A player can have several entries on a mission with different characters.
+2. **People judge the runs, the server doesn't.** A changed score, health, damage, weapon or time shows when the replay is
+   watched, and so does a match that isn't the one recorded ("Not the match recorded since..."). The host can take such a
+   run down.
+3. **One entry per mission and character.** A player can have several entries on a mission with different characters.
    Costumes are the same character. Loadouts are only shown: another loadout changes the entry only with a better run.
-5. **The higher score wins.** With the same score, the shorter match does.
+4. **The higher score wins.** With the same score, the shorter match does.
 
 ## Hosting
 
@@ -20,10 +19,8 @@ It doesn't need the game.
 
     mercs-leaderboard serve
 
-The first start makes a `leaderboard` folder with `leaderboard.toml` in it: the board's name, the address it listens at
-(port 8733), and `most_points_a_second`, what counts as a jump (30000). The best single second in an ordinary match is
-around 3000, and the points of a combo and of the time left are told apart from a jump. Everything is in that folder, so
-backing it up is copying it.
+The first start makes a `leaderboard` folder with `leaderboard.toml` in it: the board's name and the address it listens
+at (port 8733). Everything is in that folder, so backing it up is copying it.
 
 Put it behind something that does HTTPS, or players' keys travel in the open. With [Caddy](https://caddyserver.com)
 that's one line:
@@ -50,14 +47,14 @@ A player is a key of 64 hex digits, sent as `Authorization: Bearer <key>`. The g
 |---|---|---|
 | `GET /info` | anyone | `{name, api, rules}` |
 | `GET /boards/{mission}` | anyone | `{mission, entries: [...]}`, best first, at most 500 |
-| `GET /runs/{id}` | anyone | `{id, status, reason?, run?}` |
+| `GET /runs/{id}` | anyone | `{id, status, run?}` |
 | `GET /runs/{id}/replay` | anyone, for runs on the board | the replay file |
 | `PUT /me` | player | `{name}`: sets the name, 1 to 20 letters, one player each |
-| `POST /runs` | player | the replay file; `201` with the run when it's on the board, or `200` with its status when it's known, no better or turned down |
+| `POST /runs` | player | the replay file; `201` with the run when it's on the board, or `200` with its status when it's known or no better |
 
 `mission` is `(level - 1) * 256 + (number - 1)`; level 6 is EX. So 4-1 is 768 and EX-2 is 1281.
 
-`status` is `valid`, `beaten` (by a better run of the player's), `rejected`, `not_better` or `removed`.
+`status` is `valid`, `beaten` (by a better run of the player's), `not_better` or `removed`.
 
 An entry of a board:
 
@@ -75,8 +72,7 @@ for showing only. The skills' and stages' names are in `crates/mercs-leaderboard
 
 A replay file is `MERCSRPL`, a version (u32), then zlib data: for each file its name's length (u16), name, size (u64)
 and bytes, all little endian. See `crates/mercs-leaderboard/src/pack.rs`. Its `checks.txt` has the match every
-second, `frame: elapsed time_left score x y z combo_points`, `frame: - score combo_points` on the results, and `end: - score 0`
-last; `crates/mercs-leaderboard/src/score.rs` is the check.
+second, `frame: elapsed time_left score x y z combo_points`, and `frame: - score combo_points` on the results.
 
 `zakuro <game> --check-replay <replay folder>` plays a replay without a window and tells whether it's the match that was
 recorded, for a host who'd rather not watch. It needs your own copy of the game.

@@ -1,6 +1,6 @@
 //! the server: a database, the replays in a folder, and the API over HTTP
 //!
-//! It never holds or needs the game: what it looks at is how a run's score climbs (score.rs).
+//! It never holds or needs the game. Runs aren't judged here: their replays are there for everyone to watch.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use crate::{pack, score, Board, Entry, Info, Player, Problem, Run, RunStatus, Status, API, MAX_REPLAY, RULES};
+use crate::{pack, Board, Entry, Info, Player, Problem, Run, RunStatus, Status, API, MAX_REPLAY, RULES};
 
 /// leaderboard.toml, made on the first start
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -19,13 +19,11 @@ pub struct Config {
     pub listen: String,
     /// the rules numbers it takes runs of
     pub rules: Vec<u32>,
-    /// a run whose score climbs by more than this in a second is turned down
-    pub most_points_a_second: u32,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { name: "Mercenaries 3D leaderboard".into(), listen: "0.0.0.0:8733".into(), rules: vec![RULES], most_points_a_second: score::MOST_A_SECOND }
+        Config { name: "Mercenaries 3D leaderboard".into(), listen: "0.0.0.0:8733".into(), rules: vec![RULES] }
     }
 }
 
@@ -80,7 +78,7 @@ impl Server {
                  id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, name TEXT NOT NULL UNIQUE COLLATE NOCASE,
                  since INTEGER NOT NULL, banned INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS runs (
-                 id TEXT PRIMARY KEY, player INTEGER NOT NULL REFERENCES players(id), status TEXT NOT NULL, reason TEXT,
+                 id TEXT PRIMARY KEY, player INTEGER NOT NULL REFERENCES players(id), status TEXT NOT NULL,
                  uploaded INTEGER NOT NULL, hash TEXT NOT NULL UNIQUE,
                  mission INTEGER, character TEXT, score INTEGER, seconds REAL, run TEXT);
              CREATE INDEX IF NOT EXISTS boards ON runs (mission, status, score);",
@@ -149,7 +147,7 @@ impl Server {
         if request.body.len() > MAX_REPLAY {
             return Err((413, "the replay is too big".into()));
         }
-        let (claim, checks) = pack::claim(request.body).map_err(|error| (400, error))?;
+        let claim = pack::claim(request.body).map_err(|error| (400, error))?;
         if !self.config.rules.contains(&claim.rules) {
             return Err((422, "this server doesn't take runs of this version of the game".into()));
         }
@@ -169,16 +167,12 @@ impl Server {
             return json(200, &self.status(&id)?);
         }
         let id = crate::random_key()[..16].to_owned();
-        if let Some(reason) = score::jump(&checks, run.score, self.config.most_points_a_second) {
-            db.execute("INSERT INTO runs (id, player, status, reason, uploaded, hash) VALUES (?1, ?2, 'rejected', ?3, ?4, ?5)", params![id, player, reason, now(), hash]).map_err(broken)?;
-            return json(200, &RunStatus { id, status: Status::Rejected, reason: Some(reason), run: None });
-        }
         let best: Option<(String, u32, f64)> = db
             .query_row("SELECT id, score, seconds FROM runs WHERE player = ?1 AND mission = ?2 AND character = ?3 AND status = 'valid'", params![player, run.mission, run.character], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()
             .map_err(broken)?;
         if best.as_ref().is_some_and(|(_, score, seconds)| !better((run.score, f64::from(run.seconds)), (*score, *seconds))) {
-            return json(200, &RunStatus { id: String::new(), status: Status::NotBetter, reason: None, run: None });
+            return json(200, &RunStatus { id: String::new(), status: Status::NotBetter, run: None });
         }
         std::fs::write(self.file(&id), request.body).map_err(broken)?;
         let deal = db.transaction().map_err(broken)?;
@@ -195,7 +189,7 @@ impl Server {
         if let Some((old, ..)) = best {
             let _ = std::fs::remove_file(self.file(&old));
         }
-        json(201, &RunStatus { id, status: Status::Valid, reason: None, run: Some(run) })
+        json(201, &RunStatus { id, status: Status::Valid, run: Some(run) })
     }
 
     fn file(&self, id: &str) -> PathBuf {
@@ -203,9 +197,9 @@ impl Server {
     }
 
     fn status(&self, id: &str) -> Result<RunStatus, (u16, String)> {
-        let row: Option<(String, Option<String>, Option<String>)> = self.db().query_row("SELECT status, reason, run FROM runs WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional().map_err(broken)?;
-        let (status, reason, run) = row.ok_or((404, "there's no such run".to_owned()))?;
-        Ok(RunStatus { id: id.to_owned(), status: Status::of(&status).ok_or_else(|| broken("a status it doesn't know"))?, reason, run: run.and_then(|run| serde_json::from_str(&run).ok()) })
+        let row: Option<(String, Option<String>)> = self.db().query_row("SELECT status, run FROM runs WHERE id = ?1", [id], |row| Ok((row.get(0)?, row.get(1)?))).optional().map_err(broken)?;
+        let (status, run) = row.ok_or((404, "there's no such run".to_owned()))?;
+        Ok(RunStatus { id: id.to_owned(), status: Status::of(&status).ok_or_else(|| broken("a status it doesn't know"))?, run: run.and_then(|run| serde_json::from_str(&run).ok()) })
     }
 
     /// anyone may watch what's on the board
@@ -366,23 +360,6 @@ mod tests {
         assert_eq!(test.board().len(), 3);
         // a beaten run's replay isn't kept
         assert_eq!(std::fs::read_dir(test.dir.join("replays")).unwrap().count(), 3);
-    }
-
-    #[test]
-    fn a_jump_is_turned_down() {
-        let test = Test::new("jump");
-        let dir = pack::tests::folder(&format!("jump-{}", std::process::id()), "Chris", 9000, 100.0);
-        std::fs::write(dir.join("checks.txt"), "60: 1.0 9.0 400 0.0 0.0 0.0 0\n120: 2.0 8.0 99999 0.0 0.0 0.0 0\nend: - 99999 0\n").unwrap();
-        let meta = std::fs::read_to_string(dir.join("meta.toml")).unwrap().replace("9000", "99999");
-        std::fs::write(dir.join("meta.toml"), meta).unwrap();
-        let packed = pack::pack(&dir).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-        for _ in 0..2 {
-            let (_, run) = test.ask("POST", "/api/v1/runs", Some(&key(1)), &packed);
-            assert_eq!((run["status"].as_str(), run["reason"].as_str()), (Some("rejected"), Some("the score jumps by 99599 points at 0:02")));
-        }
-        assert_eq!(test.board(), []);
-        assert_eq!(std::fs::read_dir(test.dir.join("replays")).unwrap().count(), 0);
     }
 
     #[test]
