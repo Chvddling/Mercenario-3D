@@ -661,13 +661,14 @@ impl Gpu {
     }
 
     /// draws on the host's GPU from now on instead of in software, and says which GPU that is
-    /// scale is how many times the console's res it draws at, for sharper pictures
+    /// scale is how many times the console's res it draws at, for sharper pictures, samples how many a pixel, for smooth edges
     /// on the device of a Vulkan presenter (when it gives one) the screens get shown straight from the images drawn
     /// the compiled pipelines are kept for the next time the game w/ the given title id runs
     #[cfg(feature = "vulkan")]
     pub fn enable_hardware_renderer(
         &mut self,
         scale: u32,
+        samples: u32,
         device: Option<std::sync::Arc<SharedDevice>>,
         title: Option<u64>,
     ) -> Result<String, String> {
@@ -677,9 +678,13 @@ impl Gpu {
             None => raster::hardware::Hardware::with_device(std::sync::Arc::new(raster::hardware::own_device()?), false, kept)?,
         };
         let scale = hardware.set_scale(scale);
+        let smooth = match hardware.set_samples(samples) {
+            1 => String::new(),
+            samples => format!(" w/ {samples}x anti-aliasing"),
+        };
         let shaded = if hardware.shades() { "" } else { ", vertices shaded on the CPU," };
         let direct = if hardware.direct() { ", shown straight from the GPU," } else { "" };
-        let name = format!("{} at {scale}x{shaded}{direct}", hardware.name());
+        let name = format!("{} at {scale}x{smooth}{shaded}{direct}", hardware.name());
         self.resources.hardware = Some(hardware);
         Ok(name)
     }

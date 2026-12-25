@@ -6750,6 +6750,85 @@ mod tests {
         }
     }
 
+    /// w/ anti-aliasing a triangle's edge gets colors between its own and what's behind it, everything else stays the same:
+    /// what memory held in the color, depth and stencil goes thru the samples and back, and so do twins
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn anti_aliasing_smooths_edges_alone() {
+        const WIDTH: u32 = 240;
+        const HEIGHT: u32 = 320;
+        const COLORS: u32 = 0x10_0000;
+        const DEPTHS: u32 = 0x20_0000;
+        const BYTES: usize = (WIDTH * HEIGHT * 4) as usize;
+        let mut registers = target_registers();
+        registers[REG_VIEWPORT_WIDTH] = float24(WIDTH as f32 / 2.0);
+        registers[REG_VIEWPORT_HEIGHT] = float24(HEIGHT as f32 / 2.0);
+        registers[REG_FRAMEBUFFER_DIMENSIONS] = WIDTH | ((HEIGHT - 1) << 12) | 1 << 24;
+        registers[REG_COLOR_BUFFER_ADDRESS] = COLORS >> 3;
+        registers[REG_DEPTH_BUFFER_ADDRESS] = DEPTHS >> 3;
+        // drawn always, w/ its depth, and the stencil set to 0x5A
+        registers[REG_DEPTH_COLOR_MASK] = 0xF << 8 | 1 | 1 << 4 | 1 << 12;
+        registers[REG_STENCIL_TEST] = 1 | 1 << 4 | 0xFF << 8 | 0x5A << 16 | 0xFF << 24;
+        registers[REG_STENCIL_OP] = 2 | 2 << 4 | 2 << 8;
+        let slanted: Vec<Vertex> = [[-0.7, -0.6], [0.8, -0.3], [-0.2, 0.9]]
+            .into_iter()
+            .map(|[x, y]| Vertex { clip: [x, y, -0.5, 1.0], color: RED, texcoords: [[0.0; 2]; 3], quaternion: [0.0, 0.0, 0.0, 1.0], view: [0.0; 3], texcoord0_w: 1.0 })
+            .collect();
+        let draw = |samples: u32, fill: bool| -> Option<(Vec<u8>, Vec<u8>)> {
+            let mut hardware = hardware::Hardware::new().ok()?;
+            if hardware.set_samples(samples) != samples {
+                return None;
+            }
+            let mut resources = Resources { hardware: Some(hardware), ..Default::default() };
+            let mut memory = ConsoleMemory::default();
+            let mut seed = 5u32;
+            let mut noise = vec![0u8; BYTES];
+            if fill {
+                for byte in &mut noise {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    *byte = (seed >> 16) as u8;
+                }
+            } else {
+                for pixel in noise.chunks_mut(4) {
+                    pixel.copy_from_slice(&[0x40, 0x80, 0xC0, 0x21]);
+                }
+            }
+            memory.write(COLORS, &noise);
+            memory.write(DEPTHS, &noise);
+            // twice, the second one over what the samples hold
+            for _ in 0..2 {
+                rasterize_shaded(&registers, &mut memory, &mut resources, &slanted);
+            }
+            resources.hardware.as_mut().unwrap().flush(&mut memory).unwrap();
+            let (mut colors, mut depths) = (vec![0u8; BYTES], vec![0u8; BYTES]);
+            memory.read(COLORS, &mut colors);
+            memory.read(DEPTHS, &mut depths);
+            Some((colors, depths))
+        };
+        for fill in [true, false] {
+            let Some((plain, plain_depths)) = draw(1, fill) else { return };
+            for samples in [2, 4, 8] {
+                let Some((smooth, depths)) = draw(samples, fill) else { continue };
+                let differ = |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(a, b)| a != b).count();
+                let edges = differ(&plain, &smooth);
+                // the three edges run about 240 + 320 + 320 pixels
+                assert!((100..2500).contains(&edges), "{edges} pixels of the edges at {samples}x");
+                // depth is worked out at a sample instead of the pixel's middle, a rounding step apart where nothing slopes
+                let same = |a: &[u8], b: &[u8]| {
+                    let depth = |raw: &[u8]| i32::from_le_bytes([raw[0], raw[1], raw[2], 0]);
+                    a[3] == b[3] && (depth(a) - depth(b)).abs() <= 2
+                };
+                let depth_edges = plain_depths.chunks(4).zip(depths.chunks(4)).filter(|(a, b)| !same(a, b)).count();
+                assert!(depth_edges < 1500, "{depth_edges} depths at {samples}x");
+                if !fill {
+                    let shades: std::collections::HashSet<&[u8]> = smooth.chunks(4).collect();
+                    assert!((3..=2 * samples as usize).contains(&shades.len()), "{} colors at {samples}x", shades.len());
+                    assert_eq!(plain.chunks(4).collect::<std::collections::HashSet<_>>().len(), 2);
+                }
+            }
+        }
+    }
+
     /// a draw in between goes into twins of the buffers it draws into,
     /// which start as the buffers were after the title's own draw,
     /// and a transfer turns the twin's picture upright beside the screen's

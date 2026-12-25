@@ -113,6 +113,8 @@ pub struct MercsSettings {
     pub spawn: BTreeMap<String, i32>,
     /// 60 updates a second, the baked fixes on; off is the game's own 30
     pub sixty: bool,
+    /// 120 pictures a second: the game's own 60 and one drawn between each two, nothing in the game itself changes
+    pub smooth: bool,
     /// the clocks, real time against the game's
     pub clocks: bool,
     /// every enemy's state and place
@@ -240,6 +242,7 @@ impl Default for MercsSettings {
             spawn_menu: true,
             spawn: BTreeMap::new(),
             sixty: true,
+            smooth: false,
             clocks: false,
             ai: false,
             stuck_watch: false,
@@ -869,6 +872,18 @@ impl Mercs {
     }
 
     /// how fast the frontend should run while a replay plays
+    /// 120 pictures a second, as the player set it, also while a replay's settings stand in for theirs
+    pub fn smooth(&self) -> bool {
+        self.replays.playback.as_ref().map_or(&self.settings, |playback| &playback.own_settings).smooth && self.settings.sixty
+    }
+
+    fn set_smooth(&mut self, on: bool) {
+        self.settings.smooth = on;
+        if let Some(playback) = &mut self.replays.playback {
+            playback.own_settings.smooth = on;
+        }
+    }
+
     pub fn replay_pace(&self) -> Option<crate::mercs3d_replay::Pace> {
         self.replays.pace()
     }
@@ -2100,9 +2115,22 @@ impl Mercs {
                 }
             });
             egui::CollapsingHeader::new("Debug").default_open(true).show(ui, |ui| {
-                ui.checkbox(&mut self.settings.sixty, "60 fps (and its fixes); off is the game's own 30")
-                    .on_hover_text("Switches right away, even mid match. The baked 60 fps fixes look at the game's step, so at 30 they do nothing.");
-                ui.label(RichText::new(format!("running {fps:.1} frames a second")).weak());
+                let (sixty, smooth) = (self.settings.sixty, self.smooth());
+                let mut rate = if smooth { 120 } else if sixty { 60 } else { 30 };
+                ui.horizontal(|ui| {
+                    ui.label("Frames a second");
+                    ui.selectable_value(&mut rate, 30, "30").on_hover_text("The game's own.");
+                    ui.selectable_value(&mut rate, 60, "60").on_hover_text("The game updates 60 times a second, with its 60 fps fixes.");
+                    ui.selectable_value(&mut rate, 120, "120").on_hover_text(
+                        "The game runs just as at 60, same timing, same enemies, and a picture gets drawn between each two of its own, with everything halfway. \
+                         For screens of 120 Hz and up. The picture is 1/120 of a second later than at 60. It takes the 3D drawn on the GPU.",
+                    );
+                });
+                self.settings.sixty = rate >= 60;
+                if smooth != (rate == 120) {
+                    self.set_smooth(rate == 120);
+                }
+                ui.label(RichText::new(format!("showing {fps:.1} frames a second")).weak());
                 ui.checkbox(&mut self.settings.clocks, "Clocks: real time, game time, match timer");
                 ui.checkbox(&mut self.settings.ai, "Enemy AI: state, time in state, place");
                 ui.checkbox(&mut self.settings.stuck_watch, "Report stuck enemies (saves a state + stuck.log)");
@@ -2132,7 +2160,9 @@ impl Mercs {
             if self.settings.sixty != before.sixty {
                 game::set_sixty(system, self.settings.sixty, self.replays.steady());
                 self.applied_sixty = Some(self.settings.sixty);
-                requests.push(Request::Toast(if self.settings.sixty { "60 fps".into() } else { "30 fps".into() }));
+            }
+            if (self.settings.sixty, self.settings.smooth) != (before.sixty, before.smooth) {
+                requests.push(Request::Toast(if self.smooth() { "120 fps" } else if self.settings.sixty { "60 fps" } else { "30 fps" }.into()));
             }
             self.save();
         }

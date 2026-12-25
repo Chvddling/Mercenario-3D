@@ -8,7 +8,7 @@
 //! and halfway between two of them is close to the transform halfway between,
 //! for the lil a 30th of a second moves things
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::registers::*;
 use crate::shader::{ShaderUnit, Vec4, FLOAT_UNIFORMS};
@@ -89,6 +89,13 @@ pub(crate) struct Interpolation {
     before: HashMap<u64, Drawn>,
     /// this frame's so far
     now: HashMap<u64, Drawn>,
+    /// draws whose vertices lie elsewhere from frame to frame, by what else they draw
+    /// a title writing them afresh every frame does that into two buffers by turns, one for the GPU to read meanwhile
+    /// (Mercenaries 3D's effects and HUD), those match whatever their addresses
+    wandering: HashSet<u64>,
+    /// the ones the frame b4 drew and this one draws, to tell
+    there: HashSet<u64>,
+    there_now: HashSet<u64>,
     /// uniforms in between given back, for the next ones instead of allocating
     spare: Option<Box<Uniforms>>,
     /// the uniforms each program places its vertices w/, by its fingerprint, its entry point,
@@ -133,7 +140,17 @@ impl Interpolation {
     /// give the uniforms back once drawn w/
     pub(crate) fn draw(&mut self, registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>, between: bool) -> Option<Box<Uniforms>> {
         self.draws += 1;
-        let key = key(registers, vertex, geometry);
+        let anywhere = key(registers, vertex, geometry, false);
+        self.there_now.insert(anywhere);
+        let mut wanders = self.wandering.contains(&anywhere);
+        let mut key = key(registers, vertex, geometry, !wanders);
+        if between && !wanders && self.there.contains(&anywhere) && !self.before.contains_key(&key) {
+            // it was there, somewhere else. matching it so starts w/ the next frame, which finds this one's by the same key
+            self.wandering.insert(anywhere);
+            wanders = true;
+            key = anywhere;
+        }
+        debug_assert!(!wanders || key == anywhere);
         let drawn = self.now.entry(key).or_default();
         drawn.uniforms.push(*vertex.float_uniforms);
         drawn.moves.push([[0.0; 4]; FLOAT_UNIFORMS]);
@@ -241,6 +258,8 @@ impl Interpolation {
     /// the frame's done, its draws are the ones the next frame's match, plus how they matched the frame b4's
     pub(crate) fn frame_done(&mut self) -> Matches {
         let matches = Matches { draws: self.draws, matched: self.matched, moved: self.moved, jumped: self.jumped, jumping: self.jumping };
+        std::mem::swap(&mut self.there, &mut self.there_now);
+        self.there_now.clear();
         let mut older = std::mem::replace(&mut self.before, std::mem::take(&mut self.now));
         for drawn in self.before.values_mut() {
             drawn.taken.clear();
@@ -261,8 +280,8 @@ impl Interpolation {
 }
 
 /// what a draw draws, the same from frame to frame for a model drawn the same way, its programs,
-/// its vertex arrays, the buffers it draws into and its first texture
-fn key(registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>) -> u64 {
+/// its vertex arrays, their shape alone when it isn't said where they are, the buffers it draws into and its first texture
+fn key(registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>, placed: bool) -> u64 {
     let mix = |hash: u64, word: u64| (hash.rotate_left(5) ^ word).wrapping_mul(0x517C_C1B7_2722_0A95);
     // from an odd start, so words of zero still count
     let mut hash = mix(mix(0x9E37_79B9_7F4A_7C15, vertex.fingerprint()), vertex.entry_point as u64);
@@ -280,9 +299,12 @@ fn key(registers: &[u32], vertex: &ShaderUnit, geometry: Option<&ShaderUnit>) ->
         REG_TEXTURE0_ADDRESS,
     ];
     for register in arrays.chain(others) {
-        hash = mix(hash, registers[register] as u64);
+        // the arrays' addresses are offsets from the base, only it moves
+        let left_out = !placed && register == REG_ATTRIBUTE_BASE;
+        hash = mix(hash, if left_out { 0 } else { registers[register] as u64 });
     }
-    hash
+    // no key of one kind is one of the other
+    mix(hash, placed as u64)
 }
 
 #[cfg(test)]
@@ -326,6 +348,39 @@ mod tests {
         let second = interpolation.frame_done();
         assert_eq!(second, Matches { draws: 4, matched: 3, moved: 2, jumped: 0, jumping: 0 });
         assert!(second.smooth());
+    }
+
+    /// vertices written into two buffers by turns still match, from the third frame on,
+    /// and models that only differ in where their vertices are stay apart
+    #[test]
+    fn draws_match_thru_two_buffers_by_turns() {
+        let mut interpolation = Interpolation::default();
+        let at = |base: u32| {
+            let mut registers = registers(3);
+            registers[REG_ATTRIBUTE_BASE] = base;
+            registers
+        };
+        let mut moved = Vec::new();
+        for frame in 0..6u32 {
+            let x = frame as f32 * 0.1;
+            let effect = interpolation.draw(&at(100 + frame % 2), &unit(x), None, true);
+            moved.push(effect.as_ref().map(|between| (between[0][3] * 100.0).round()));
+            effect.into_iter().for_each(|between| interpolation.give_back(between));
+            interpolation.frame_done();
+        }
+        assert_eq!(moved, [None, None, Some(15.0), Some(25.0), Some(35.0), Some(45.0)]);
+        let mut interpolation = Interpolation::default();
+        for frame in 0..3u32 {
+            for model in [200, 300] {
+                let x = model as f32 + frame as f32 * 0.1;
+                if let Some(between) = interpolation.draw(&at(model), &unit(x), None, true) {
+                    assert!((between[0][3] - (x - 0.05)).abs() < 1e-3);
+                    interpolation.give_back(between);
+                }
+            }
+            interpolation.frame_done();
+        }
+        assert!(interpolation.wandering.is_empty());
     }
 
     /// a uniform the coords may read too that jumps is as the frame has it,

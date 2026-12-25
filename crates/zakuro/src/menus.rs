@@ -720,6 +720,7 @@ impl Menus {
                 rasterizer(ui, &mut settings.hardware_rasterizer);
                 ui.add_enabled_ui(settings.hardware_rasterizer, |ui| {
                     resolution(ui, &mut settings.resolution);
+                    anti_aliasing(ui, &mut settings.anti_aliasing);
                     texture_packs(ui, &mut settings.texture_packs);
                 });
                 let interpolates = settings.hardware_rasterizer && settings.renderer == Renderer::Vulkan;
@@ -877,6 +878,7 @@ impl Menus {
                 ui.heading("Graphics");
                 own(ui, &mut game.hardware_rasterizer, &general.hardware_rasterizer, rasterizer);
                 own(ui, &mut game.resolution, &general.resolution, resolution);
+                own(ui, &mut game.anti_aliasing, &general.anti_aliasing, anti_aliasing);
                 own(ui, &mut game.texture_packs, &general.texture_packs, texture_packs);
                 own(ui, &mut game.frame_interpolation, &general.frame_interpolation, interpolation);
                 own(ui, &mut game.scale, &general.scale, window_scale);
@@ -892,7 +894,7 @@ impl Menus {
                 own(ui, &mut game.language, &general.language, language);
                 own(ui, &mut game.recompiled, &general.recompiled, code);
                 ui.separator();
-                ui.label(RichText::new("Where the 3D is drawn, its resolution, the texture packs, the language and what runs the code change the next time the game starts, or with Reset.").weak());
+                ui.label(RichText::new("Where the 3D is drawn, its resolution and anti-aliasing, the texture packs, the language and what runs the code change the next time the game starts, or with Reset.").weak());
                 if ui.add_enabled(game != GameSettings::default(), egui::Button::new("Follow the general settings in everything")).clicked() {
                     game = GameSettings::default();
                 }
@@ -1029,6 +1031,17 @@ fn rasterizer(ui: &mut egui::Ui, value: &mut bool) {
 fn resolution(ui: &mut egui::Ui, value: &mut u32) {
     ui.add(egui::Slider::new(value, 1..=8).text("Resolution").suffix("x"))
         .on_hover_text("How many times the console's resolution the 3D is drawn at. Past what the window shows, the extra pixels smooth the edges, at a cost to the GPU that grows fast.");
+}
+
+fn anti_aliasing(ui: &mut egui::Ui, value: &mut u32) {
+    ui.horizontal(|ui| {
+        for (samples, name) in [(1, "Off"), (2, "2x"), (4, "4x"), (8, "8x")] {
+            ui.selectable_value(value, samples, name);
+        }
+        ui.label("Anti-aliasing");
+    })
+    .response
+    .on_hover_text("Smooths the jagged edges of the 3D (MSAA). A GPU that can't do as many samples takes the most it can.");
 }
 
 fn texture_packs(ui: &mut egui::Ui, value: &mut bool) {

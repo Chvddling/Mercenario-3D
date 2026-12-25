@@ -44,6 +44,12 @@ const FRAGMENT_SPIRV: &[u8] = include_bytes!("../../shaders/raster.frag.spv");
 const FRAGMENT_DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/raster_depth.frag.spv");
 const TRANSFER_SPIRV: &[u8] = include_bytes!("../../shaders/transfer.comp.spv");
 const DEPTH_SPIRV: &[u8] = include_bytes!("../../shaders/depth.comp.spv");
+const SPREAD_SPIRV: [&[u8]; 4] = [
+    include_bytes!("../../shaders/spread.vert.spv"),
+    include_bytes!("../../shaders/spread_color.frag.spv"),
+    include_bytes!("../../shaders/spread_depth.frag.spv"),
+    include_bytes!("../../shaders/spread_stencil.frag.spv"),
+];
 const UPRIGHT_SPIRV: &[u8] = include_bytes!("../../shaders/upright.comp.spv");
 /// upright.comp built w/ TO_IMAGE, for a presenter sharing the device
 const UPRIGHT_IMAGE_SPIRV: &[u8] = include_bytes!("../../shaders/upright_image.comp.spv");
@@ -400,6 +406,39 @@ struct Image {
     view: vk::ImageView,
 }
 
+/// a surface's multisampled image, what draws w/ anti-aliasing go into
+/// each rendering into it ends by resolving it into the surface's own image, which everything else reads and writes,
+/// so only what was written there since has to be brought in b4 the next draw
+struct Multi {
+    image: Image,
+    behind: Behind,
+}
+
+/// what a multisampled image lacks of the surface's own
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Behind {
+    Nothing,
+    /// all of it was cleared to a pixel
+    Cleared([u8; 4]),
+    /// anything
+    All,
+}
+
+/// what brings a surface's image into its multisampled one, see Hardware::spread
+struct Spread {
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    shaders: Vec<vk::ShaderModule>,
+    /// for color, depth, and each bit of the stencil
+    pipelines: [vk::Pipeline; 3],
+    sampler: vk::Sampler,
+    /// views of one aspect of depth images, by the image, as sampling takes them
+    aspects: HashMap<vk::Image, [vk::ImageView; 2]>,
+}
+
+/// the smallest buffer drawn into w/ anti-aliasing, a screen's. a shadow map or anything else that isn't a picture keeps its exact pixels
+const MULTISAMPLED_FROM: (u32, u32) = (240, 320);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Color(ColorFormat),
@@ -419,6 +458,8 @@ impl Kind {
 /// a color or depth buffer of the guest's, kept on the GPU w/ its rows bottom first, the other way from memory, see draw
 struct Surface {
     image: Image,
+    /// what draws w/ anti-aliasing go into, made by the first
+    multi: Option<Multi>,
     addr: u32,
     width: u32,
     height: u32,
@@ -457,6 +498,7 @@ struct Surface {
     generation: u64,
     /// the buffer as frame interpolation's in between picture has it, kept made for next time once it no longer differs
     twin: Option<Image>,
+    twin_multi: Option<Multi>,
     /// the twin holds the buffer in between, which differs from the image
     twinned: bool,
     /// counts the changes to the twin, as generation does the image's
@@ -613,6 +655,13 @@ impl Surface {
         }
         if let Some(upright) = &mut self.upright {
             upright.current = false;
+        }
+    }
+
+    /// the image changed other than by draws w/ anti-aliasing, the multisampled one lacks that
+    fn left_behind(&mut self, twin: bool, behind: Behind) {
+        if let Some(multi) = if twin { &mut self.twin_multi } else { &mut self.multi } {
+            multi.behind = behind;
         }
     }
 
@@ -1002,6 +1051,8 @@ const REPLACING_PAUSE: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
+    /// samples a pixel, more than one w/ anti-aliasing
+    samples: u32,
     /// the blend function register, when blending
     blend: Option<u32>,
     /// the logic op, when one other than copy is in use
@@ -1052,7 +1103,7 @@ pub(crate) struct Dynamic {
 }
 
 /// every generic pipeline a draw can need when the blend state is dynamic, w/ the vertex stages draws have
-fn generic_keys(shades: bool) -> Vec<PipelineKey> {
+fn generic_keys(shades: bool, samples: u32) -> Vec<PipelineKey> {
     let vertices: &[VertexStage] = if shades { &[VertexStage::Interpreted, VertexStage::Placed] } else { &[VertexStage::Placed] };
     let mut keys = Vec::new();
     for &vertex in vertices {
@@ -1064,7 +1115,7 @@ fn generic_keys(shades: bool) -> Vec<PipelineKey> {
                         fragment[25] = procedural;
                         fragment[26] = lighting;
                         fragment[28] = writes;
-                        keys.push(PipelineKey { blend: None, logic_op: None, mask: 0xF, depth, vertex, fragment });
+                        keys.push(PipelineKey { samples, blend: None, logic_op: None, mask: 0xF, depth, vertex, fragment });
                     }
                 }
             }
@@ -1412,7 +1463,7 @@ fn compile_pipeline(
         .front_face(vk::FrontFace::CLOCKWISE)
         .line_width(1.0);
     let multisample =
-        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::from_raw(key.samples));
     let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
     let mut attachment = vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::from_raw(key.mask));
@@ -1618,6 +1669,10 @@ pub struct Hardware {
     name: String,
     /// how many times the console's res surfaces are drawn at
     scale: u32,
+    /// samples a pixel of the screens' buffers draws go into, for anti-aliasing, one w/o it
+    samples_drawn: vk::SampleCountFlags,
+    /// made the first time a multisampled image lacks something it can't just be cleared to
+    spread: Option<Spread>,
     /// what depth buffers get drawn into, DEPTH_FORMAT, or where the GPU can't, FLOAT_DEPTH_FORMAT
     depth_format: vk::Format,
     /// can the GPU blit the color format, scaling needs it
@@ -1852,6 +1907,8 @@ impl Hardware {
                 batch: 0,
                 name,
                 scale: 1,
+                samples_drawn: vk::SampleCountFlags::TYPE_1,
+                spread: None,
                 depth_format,
                 blits,
                 depth_blits,
@@ -1895,13 +1952,17 @@ impl Hardware {
                 vk::ImageAspectFlags::COLOR,
             )?;
             // the generic pipelines, while the title starts, a draw that needs one b4 it's made makes it itself, like b4
-            if dynamic.blend && !hardware.waits {
-                for key in generic_keys(hardware.shades) {
-                    let module = hardware.vertex_module(key.vertex);
-                    hardware.compiler.send_generic(Job::Compile(key, module));
-                }
-            }
+            hardware.compile_generic();
             Ok(hardware)
+        }
+    }
+
+    fn compile_generic(&mut self) {
+        if self.dynamic.blend && !self.waits {
+            for key in generic_keys(self.shades, self.samples_drawn.as_raw()) {
+                let module = self.vertex_module(key.vertex);
+                self.compiler.send_generic(Job::Compile(key, module));
+            }
         }
     }
 
@@ -1918,6 +1979,22 @@ impl Hardware {
     /// how many times the console's res it draws at
     pub fn scale(&self) -> u32 {
         self.scale
+    }
+
+    /// draws w/ up to so many samples a pixel, b4 anything's drawn, and says how many it took, 1 for no anti-aliasing
+    pub fn set_samples(&mut self, samples: u32) -> u32 {
+        if self.surfaces.is_empty() {
+            // safe bc the physical device came from this instance
+            let limits = unsafe { self._shared.instance.get_physical_device_properties(self._shared.physical) }.limits;
+            let supported = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts & limits.framebuffer_stencil_sample_counts;
+            let wanted = [8u32, 4, 2].into_iter().find(|&n| n <= samples && supported.contains(vk::SampleCountFlags::from_raw(n)));
+            let wanted = vk::SampleCountFlags::from_raw(wanted.unwrap_or(1));
+            if self.samples_drawn != wanted {
+                self.samples_drawn = wanted;
+                self.compile_generic();
+            }
+        }
+        self.samples_drawn.as_raw()
     }
 
     /// draws at a multiple of the console's res, b4 anything's drawn, when the GPU can scale surfaces, and says the one it took
@@ -2000,12 +2077,26 @@ impl Hardware {
         self.image_levels(width, height, 1, format, usage, aspect)
     }
 
-    /// same w/ levels sizes, each half the last
     fn image_levels(
         &self,
         width: u32,
         height: u32,
         levels: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        aspect: vk::ImageAspectFlags,
+    ) -> Result<Image, String> {
+        self.image_samples(width, height, levels, vk::SampleCountFlags::TYPE_1, format, usage, aspect)
+    }
+
+    /// same w/ levels sizes, each half the last, or samples a pixel
+    #[allow(clippy::too_many_arguments)]
+    fn image_samples(
+        &self,
+        width: u32,
+        height: u32,
+        levels: u32,
+        samples: vk::SampleCountFlags,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
@@ -2021,7 +2112,7 @@ impl Hardware {
                         .extent(vk::Extent3D { width, height, depth: 1 })
                         .mip_levels(levels)
                         .array_layers(1)
-                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .samples(samples)
                         .tiling(vk::ImageTiling::OPTIMAL)
                         .usage(usage)
                         .sharing_mode(vk::SharingMode::EXCLUSIVE)
@@ -2287,16 +2378,14 @@ impl Hardware {
                     self.unfenced = true;
                     self.barrier();
                 }
-                let twin = |index: usize| self.surfaces[index].twin.as_ref().map(|twin| twin.view);
-                let Some(color) = twin(recorded.color) else { continue };
-                let depth = match recorded.depth {
-                    Some(index) => match twin(index) {
-                        Some(view) => Some(view),
-                        None => continue,
-                    },
-                    None => None,
-                };
-                self.begin_rendering_into(recorded.color, color, depth);
+                let has_twin = |index: usize| self.surfaces[index].twin.is_some();
+                if !has_twin(recorded.color) || !recorded.depth.is_none_or(has_twin) {
+                    continue;
+                }
+                if let Err(error) = self.begin_rendering_into(recorded.color, recorded.depth, true) {
+                    log::error!("the GPU could not draw the pictures in between, {error}");
+                    continue;
+                }
                 into = Some(buffers);
             }
             self.record(recorded);
@@ -2364,9 +2453,11 @@ impl Hardware {
         self.end_rendering();
         self.barrier();
         self.clear_rows_of(index, self.surface_view(index, false), rows, pixel);
+        self.surfaces[index].left_behind(false, Behind::All);
         // and in between, where it has a twin
         if self.surfaces[index].twinned {
             self.clear_rows_of(index, self.surface_view(index, true), rows, pixel);
+            self.surfaces[index].left_behind(true, Behind::All);
         }
         self.uploads = true;
         Ok(())
@@ -2448,7 +2539,7 @@ impl Hardware {
         {
             Some(index) => index,
             None => {
-                let (format, usage, aspect) = surface_image(kind, self.depth_format);
+                let (format, usage, aspect) = self.surface_image(kind);
                 let image = self.image(width * self.scale, height * self.scale, format, usage, aspect)?;
                 let native = match self.scale {
                     1 => None,
@@ -2462,6 +2553,8 @@ impl Hardware {
                 self.uploads = true;
                 self.surfaces.push(Surface {
                     image,
+                    multi: None,
+                    twin_multi: None,
                     addr,
                     width,
                     height,
@@ -2590,7 +2683,7 @@ impl Hardware {
             (s.width * self.scale, s.height * self.scale, s.kind)
         };
         if self.surfaces[index].twin.is_none() {
-            let (format, usage, aspect) = surface_image(kind, self.depth_format);
+            let (format, usage, aspect) = self.surface_image(kind);
             let image = self.image(width, height, format, usage, aspect)?;
             self.surfaces[index].twin = Some(image);
         }
@@ -2598,6 +2691,7 @@ impl Hardware {
         self.barrier();
         let s = &self.surfaces[index];
         let Some(twin) = &s.twin else { unreachable!("made above") };
+        let multi = s.multi.as_ref().map(|multi| (multi.image.image, multi.behind));
         let aspect = match kind {
             Kind::Color(_) => vk::ImageAspectFlags::COLOR,
             Kind::Depth(_) => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
@@ -2612,6 +2706,24 @@ impl Hardware {
         unsafe {
             self.unfenced = true;
             self.device.cmd_copy_image(self.commands, s.image.image, vk::ImageLayout::GENERAL, twin.image, vk::ImageLayout::GENERAL, &region);
+        }
+        // w/ every sample where the surface has them, spreading the resolved pixels again would soften what's drawn over
+        match multi {
+            Some((multi, Behind::Nothing)) => {
+                self.make_multi(index, true)?;
+                let Some(to) = self.surfaces[index].twin_multi.as_ref().map(|to| to.image.image) else { unreachable!("made above") };
+                self.uploads = true;
+                self.unfenced = true;
+                self.barrier();
+                // safe for the same reason, both have as many samples
+                unsafe {
+                    self.unfenced = true;
+                    self.device.cmd_copy_image(self.commands, multi, vk::ImageLayout::GENERAL, to, vk::ImageLayout::GENERAL, &region);
+                }
+                self.surfaces[index].left_behind(true, Behind::Nothing);
+            }
+            Some((_, behind)) => self.surfaces[index].left_behind(true, behind),
+            None => self.surfaces[index].left_behind(true, Behind::All),
         }
         self.uploads = true;
         let s = &mut self.surfaces[index];
@@ -2728,6 +2840,7 @@ impl Hardware {
         self.uploads = true;
         // what memory holds is the same in between
         self.surfaces[index].replaced();
+        self.surfaces[index].left_behind(false, Behind::All);
         self.surfaces[index].untwin();
         Ok(())
     }
@@ -3234,6 +3347,9 @@ impl Hardware {
             // the pixel stands in for the bytes instead of a copy of them, and is all of it in between too
             surface.untwin();
             surface.keep_pixel(&pixel);
+            let mut cleared = [0; 4];
+            cleared[..pixel.len()].copy_from_slice(&pixel);
+            surface.left_behind(false, Behind::Cleared(cleared));
             surface.dirty = None;
             surface.guarded = None;
             surface.write_guarded = None;
@@ -3940,6 +4056,7 @@ impl Hardware {
         // what's dynamic gets set below instead of held by the pipeline
         let dynamic = self.dynamic;
         let key = PipelineKey {
+            samples: if self.multisamples(color) { self.samples_drawn.as_raw() } else { 1 },
             blend: blend.filter(|_| !dynamic.blend),
             logic_op: logic_op.filter(|_| !dynamic.logic_op),
             mask: if dynamic.blend { 0xF } else { color_mask },
@@ -3959,7 +4076,7 @@ impl Hardware {
             if self.rendering != Some((color, depth)) {
                 self.end_rendering();
                 self.barrier();
-                self.begin_rendering(color, depth);
+                self.begin_rendering(color, depth)?;
             }
             if color_mask != 0 {
                 self.surfaces[color].drew(rows);
@@ -4204,29 +4321,52 @@ impl Hardware {
         }
     }
 
-    fn begin_rendering(&mut self, color: usize, depth: Option<usize>) {
-        let views = (self.surfaces[color].image.view, depth.map(|d| self.surfaces[d].image.view));
-        self.begin_rendering_into(color, views.0, views.1);
+    fn begin_rendering(&mut self, color: usize, depth: Option<usize>) -> Result<(), String> {
+        self.begin_rendering_into(color, depth, false)?;
         self.rendering = Some((color, depth));
+        Ok(())
     }
 
-    /// begins rendering into views the size of a color surface, its own image and its depth surface's or their twins
-    fn begin_rendering_into(&mut self, color: usize, color_view: vk::ImageView, depth_view: Option<vk::ImageView>) {
+    /// do draws into a color surface go into a multisampled image
+    fn multisamples(&self, color: usize) -> bool {
+        let surface = &self.surfaces[color];
+        self.samples_drawn != vk::SampleCountFlags::TYPE_1 && surface.width >= MULTISAMPLED_FROM.0 && surface.height >= MULTISAMPLED_FROM.1
+    }
+
+    /// begins rendering into a color surface's image and its depth surface's, or their twins,
+    /// w/ anti-aliasing into their multisampled ones, which resolve into them as the rendering ends
+    fn begin_rendering_into(&mut self, color: usize, depth: Option<usize>, twin: bool) -> Result<(), String> {
+        let multisampled = self.multisamples(color);
+        for index in [Some(color), depth].into_iter().flatten() {
+            if multisampled {
+                self.spread(index, twin)?;
+            } else {
+                self.surfaces[index].left_behind(twin, Behind::All);
+            }
+        }
         self.renderings += 1;
         let surface = &self.surfaces[color];
         let area = vk::Rect2D {
             offset: vk::Offset2D { x: 0, y: 0 },
             extent: vk::Extent2D { width: surface.width * self.scale, height: surface.height * self.scale },
         };
-        let attachment = |view: vk::ImageView| {
-            vk::RenderingAttachmentInfo::default()
-                .image_view(view)
+        let attachment = |index: usize, resolve: vk::ResolveModeFlags| {
+            let info = vk::RenderingAttachmentInfo::default()
                 .image_layout(vk::ImageLayout::GENERAL)
                 .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)
+                .store_op(vk::AttachmentStoreOp::STORE);
+            let own = self.surface_view(index, twin);
+            let s = &self.surfaces[index];
+            match if twin { &s.twin_multi } else { &s.multi } {
+                Some(multi) if multisampled => {
+                    info.image_view(multi.image.view).resolve_mode(resolve).resolve_image_view(own).resolve_image_layout(vk::ImageLayout::GENERAL)
+                }
+                _ => info.image_view(own),
+            }
         };
-        let colors = [attachment(color_view)];
-        let depth_attachment = depth_view.map(attachment);
+        let colors = [attachment(color, vk::ResolveModeFlags::AVERAGE)];
+        // a depth halfway between two things is neither's, the first sample's stands for the pixel
+        let depth_attachment = depth.map(|depth| attachment(depth, vk::ResolveModeFlags::SAMPLE_ZERO));
         let mut info = vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&colors);
         if let Some(depth_attachment) = &depth_attachment {
             info = info.depth_attachment(depth_attachment).stencil_attachment(depth_attachment);
@@ -4234,6 +4374,230 @@ impl Hardware {
         // safe bc we're recording, outside rendering, w/ images in the general layout
         self.unfenced = true;
         unsafe { self.device.cmd_begin_rendering(self.commands, &info) };
+        Ok(())
+    }
+
+    /// a surface's image in the device's words, sampled too where it may have to be spread
+    fn surface_image(&self, kind: Kind) -> (vk::Format, vk::ImageUsageFlags, vk::ImageAspectFlags) {
+        let (format, usage, aspect) = surface_image(kind, self.depth_format);
+        match self.samples_drawn {
+            vk::SampleCountFlags::TYPE_1 => (format, usage, aspect),
+            _ => (format, usage | vk::ImageUsageFlags::SAMPLED, aspect),
+        }
+    }
+
+    /// has a surface or its twin have a multisampled image, one just made lacks everything
+    fn make_multi(&mut self, index: usize, twin: bool) -> Result<(), String> {
+        let s = &self.surfaces[index];
+        if if twin { &s.twin_multi } else { &s.multi }.is_some() {
+            return Ok(());
+        }
+        let (width, height, kind) = (s.width * self.scale, s.height * self.scale, s.kind);
+        let (format, _, aspect) = surface_image(kind, self.depth_format);
+        let drawn = match kind {
+            Kind::Color(_) => vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            Kind::Depth(_) => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        };
+        let usage = drawn | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let image = self.image_samples(width, height, 1, self.samples_drawn, format, usage, aspect)?;
+        let multi = Some(Multi { image, behind: Behind::All });
+        let s = &mut self.surfaces[index];
+        *if twin { &mut s.twin_multi } else { &mut s.multi } = multi;
+        Ok(())
+    }
+
+    /// brings what a surface's image (or its twin's) got other than by draws into every sample of its multisampled one
+    /// outside rendering, b4 a rendering into it
+    fn spread(&mut self, index: usize, twin: bool) -> Result<(), String> {
+        self.make_multi(index, twin)?;
+        let s = &self.surfaces[index];
+        let multi = if twin { &s.twin_multi } else { &s.multi };
+        let Some(multi) = multi else { unreachable!("made above") };
+        let (view, behind) = (multi.image.view, multi.behind);
+        if behind == Behind::Nothing {
+            return Ok(());
+        }
+        let (kind, own_view) = (s.kind, self.surface_view(index, twin));
+        let own = match &s.twin {
+            Some(image) if twin && s.twinned => image.image,
+            _ => s.image.image,
+        };
+        let extent = vk::Extent2D { width: s.width * self.scale, height: s.height * self.scale };
+        // the image it reads may just have been written, by a transfer or an upload
+        self.unfenced = true;
+        self.barrier();
+        let clear = match (behind, kind) {
+            (Behind::Cleared(pixel), Kind::Color(format)) => {
+                let rgba = format.decode(&pixel[..format.bytes_per_pixel()]).map(|c| c as f32 / 255.0);
+                Some(vk::ClearValue { color: vk::ClearColorValue { float32: rgba } })
+            }
+            (Behind::Cleared(pixel), Kind::Depth(sample)) => {
+                let word = u32::from_le_bytes([pixel[0], pixel[1], pixel[2], 0]);
+                let (depth, stencil) = match sample {
+                    2 => ((((word & 0xFFFF) as u64 * 0xFF_FFFF + 0x7FFF) / 0xFFFF) as u32, 0),
+                    3 => (word, 0),
+                    _ => (word, pixel[3] as u32),
+                };
+                Some(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: float_depth(depth), stencil } })
+            }
+            _ => None,
+        };
+        let (load, value) = match (clear, kind) {
+            (Some(value), _) => (vk::AttachmentLoadOp::CLEAR, value),
+            // the stencil's bits get set over zeros
+            (None, Kind::Depth(_)) => (vk::AttachmentLoadOp::CLEAR, vk::ClearValue::default()),
+            (None, Kind::Color(_)) => (vk::AttachmentLoadOp::DONT_CARE, vk::ClearValue::default()),
+        };
+        let attachment = [vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::GENERAL)
+            .load_op(load)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(value)];
+        let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+        let info = vk::RenderingInfo::default().render_area(area).layer_count(1);
+        let info = match kind {
+            Kind::Color(_) => info.color_attachments(&attachment),
+            Kind::Depth(_) => info.depth_attachment(&attachment[0]).stencil_attachment(&attachment[0]),
+        };
+        let spreads = if clear.is_none() { Some(self.spread_views(kind, own, own_view)?) } else { None };
+        self.renderings += 1;
+        // safe bc we're recording, outside rendering, w/ images in the general layout, the one read made to be sampled
+        unsafe {
+            self.device.cmd_begin_rendering(self.commands, &info);
+            if let (Some((views, count)), Some(spread)) = (spreads, &self.spread) {
+                let viewport = vk::Viewport { x: 0.0, y: 0.0, width: extent.width as f32, height: extent.height as f32, min_depth: 0.0, max_depth: 1.0 };
+                for (n, &view) in views.iter().enumerate().take(count) {
+                    let pipeline = match kind {
+                        Kind::Color(_) => 0,
+                        Kind::Depth(_) => 1 + n,
+                    };
+                    self.device.cmd_bind_pipeline(self.commands, vk::PipelineBindPoint::GRAPHICS, spread.pipelines[pipeline]);
+                    self.device.cmd_set_viewport(self.commands, 0, &[viewport]);
+                    self.device.cmd_set_scissor(self.commands, 0, &[area]);
+                    let image = [vk::DescriptorImageInfo::default().sampler(spread.sampler).image_view(view).image_layout(vk::ImageLayout::GENERAL)];
+                    let write = [vk::WriteDescriptorSet::default().dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&image)];
+                    self.push.cmd_push_descriptor_set(self.commands, vk::PipelineBindPoint::GRAPHICS, spread.layout, 0, &write);
+                    let bits = if pipeline == 2 { 0..8 } else { 0..1 };
+                    for bit in bits {
+                        if pipeline == 2 {
+                            self.device.cmd_set_stencil_write_mask(self.commands, vk::StencilFaceFlags::FRONT_AND_BACK, 1 << bit);
+                        }
+                        self.device.cmd_push_constants(self.commands, spread.layout, vk::ShaderStageFlags::FRAGMENT, 0, &(1u32 << bit).to_le_bytes());
+                        self.device.cmd_draw(self.commands, 3, 1, 0, 0);
+                    }
+                }
+                // the draws' state was set for theirs
+                self.set = Set::default();
+                self.pushed = [None; BINDINGS];
+            }
+            self.device.cmd_end_rendering(self.commands);
+        }
+        self.unfenced = true;
+        self.barrier();
+        self.surfaces[index].left_behind(twin, Behind::Nothing);
+        Ok(())
+    }
+
+    /// what spreading a surface's image samples, and how many: its color, or its depth and then its stencil
+    fn spread_views(&mut self, kind: Kind, image: vk::Image, view: vk::ImageView) -> Result<([vk::ImageView; 2], usize), String> {
+        if self.spread.is_none() {
+            self.spread = Some(self.make_spread()?);
+        }
+        let Kind::Depth(bytes) = kind else { return Ok(([view; 2], 1)) };
+        let count = if bytes == 4 { 2 } else { 1 };
+        let Some(spread) = &mut self.spread else { unreachable!("made above") };
+        if let Some(&views) = spread.aspects.get(&image) {
+            return Ok((views, count));
+        }
+        let mut views = [vk::ImageView::null(); 2];
+        for (view, aspect) in views.iter_mut().zip([vk::ImageAspectFlags::DEPTH, vk::ImageAspectFlags::STENCIL]) {
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(self.depth_format)
+                .subresource_range(vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1));
+            // safe bc the image is ours and lives as long as this
+            *view = unsafe { self.device.create_image_view(&info, None) }.map_err(vk_error("create an image view"))?;
+        }
+        spread.aspects.insert(image, views);
+        Ok((views, count))
+    }
+
+    fn make_spread(&self) -> Result<Spread, String> {
+        // safe bc it's plain object creation on our device, w/ create infos that live as long as each call
+        unsafe {
+            let bindings = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+            let info = vk::DescriptorSetLayoutCreateInfo::default().flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR).bindings(&bindings);
+            let set_layout = self.device.create_descriptor_set_layout(&info, None).map_err(vk_error("create a descriptor set layout"))?;
+            let set_layouts = [set_layout];
+            let ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).size(4)];
+            let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&ranges);
+            let layout = self.device.create_pipeline_layout(&info, None).map_err(vk_error("create a pipeline layout"))?;
+            let mut shaders = Vec::new();
+            for spirv in SPREAD_SPIRV {
+                let words = ash::util::read_spv(&mut Cursor::new(spirv)).map_err(|e| e.to_string())?;
+                let info = vk::ShaderModuleCreateInfo::default().code(&words);
+                shaders.push(self.device.create_shader_module(&info, None).map_err(vk_error("create a shader module"))?);
+            }
+            let sampler = self.device.create_sampler(&vk::SamplerCreateInfo::default(), None).map_err(vk_error("create a sampler"))?;
+            let mut pipelines = [vk::Pipeline::null(); 3];
+            for (n, pipeline) in pipelines.iter_mut().enumerate() {
+                let stages = [(vk::ShaderStageFlags::VERTEX, shaders[0]), (vk::ShaderStageFlags::FRAGMENT, shaders[n + 1])]
+                    .map(|(stage, module)| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(module).name(c"main"));
+                let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+                let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+                let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+                let rasterization = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
+                let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(self.samples_drawn);
+                let write = vk::StencilOpState {
+                    fail_op: vk::StencilOp::REPLACE,
+                    pass_op: vk::StencilOp::REPLACE,
+                    depth_fail_op: vk::StencilOp::REPLACE,
+                    compare_op: vk::CompareOp::ALWAYS,
+                    compare_mask: 0xFF,
+                    write_mask: 0xFF,
+                    reference: 0xFF,
+                };
+                let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+                    .depth_test_enable(n == 1)
+                    .depth_write_enable(n == 1)
+                    .depth_compare_op(vk::CompareOp::ALWAYS)
+                    .stencil_test_enable(n == 2)
+                    .front(write)
+                    .back(write);
+                let attachments = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+                let colors = [COLOR_FORMAT];
+                let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(if n == 0 { &attachments } else { &[] });
+                let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR, vk::DynamicState::STENCIL_WRITE_MASK];
+                let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(if n == 2 { &states } else { &states[..2] });
+                let mut rendering = match n {
+                    0 => vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&colors),
+                    _ => vk::PipelineRenderingCreateInfo::default().depth_attachment_format(self.depth_format).stencil_attachment_format(self.depth_format),
+                };
+                let info = vk::GraphicsPipelineCreateInfo::default()
+                    .stages(&stages)
+                    .vertex_input_state(&vertex_input)
+                    .input_assembly_state(&assembly)
+                    .viewport_state(&viewport)
+                    .rasterization_state(&rasterization)
+                    .multisample_state(&multisample)
+                    .depth_stencil_state(&depth_stencil)
+                    .color_blend_state(&blend)
+                    .dynamic_state(&dynamic)
+                    .layout(layout)
+                    .push_next(&mut rendering);
+                *pipeline = self
+                    .device
+                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
+                    .map_err(|(_, error)| format!("could not create a pipeline, {error}"))?[0];
+            }
+            Ok(Spread { set_layout, layout, shaders, pipelines, sampler, aspects: HashMap::new() })
+        }
     }
 
     /// runs what the batch recorded and writes everything it drew back to guest memory
@@ -4390,7 +4754,9 @@ impl Hardware {
         let views = (self.surfaces[source].image.view, self.surfaces[target].image.view);
         let size = (t.copy.0 * self.scale, t.copy.1 * self.scale);
         self.dispatch_transfer(views, constants, size)?;
+        self.surfaces[target].left_behind(false, Behind::All);
         if twinned {
+            self.surfaces[target].left_behind(true, Behind::All);
             self.dispatch_transfer((self.surface_view(source, true), self.surface_view(target, true)), constants, size)?;
             self.surfaces[target].twin_changed();
         }
@@ -4515,6 +4881,8 @@ impl Hardware {
             self.surfaces[target].twin_changed();
         }
         self.uploads = true;
+        self.surfaces[target].left_behind(false, Behind::All);
+        self.surfaces[target].left_behind(true, Behind::All);
         self.surfaces[target].drew((0, rows));
         self.surfaces[target].guard_writes(memory);
         self.overdrawn(target, (0, rows), None);
@@ -5711,7 +6079,8 @@ impl Drop for Hardware {
             for surface in &self.surfaces {
                 self.destroy_image(&surface.image);
                 let uprights = [&surface.upright, &surface.twin_upright].into_iter().flatten().map(|upright| &upright.image);
-                for image in [&surface.native, &surface.twin].into_iter().flatten().chain(uprights) {
+                let multis = [&surface.multi, &surface.twin_multi].into_iter().flatten().map(|multi| &multi.image);
+                for image in [&surface.native, &surface.twin].into_iter().flatten().chain(uprights).chain(multis) {
                     self.destroy_image(image);
                 }
             }
@@ -5722,6 +6091,20 @@ impl Drop for Hardware {
             for buffer in buffers.chain(captures) {
                 self.device.destroy_buffer(buffer.buffer, None);
                 self.device.free_memory(buffer.memory, None);
+            }
+            if let Some(spread) = &self.spread {
+                for &view in spread.aspects.values().flatten() {
+                    self.device.destroy_image_view(view, None);
+                }
+                for &pipeline in &spread.pipelines {
+                    self.device.destroy_pipeline(pipeline, None);
+                }
+                for &shader in &spread.shaders {
+                    self.device.destroy_shader_module(shader, None);
+                }
+                self.device.destroy_sampler(spread.sampler, None);
+                self.device.destroy_pipeline_layout(spread.layout, None);
+                self.device.destroy_descriptor_set_layout(spread.set_layout, None);
             }
             for compute in [&self.transfer, &self.depth, &self.upright, &self.upright_image].into_iter().flatten() {
                 self.device.destroy_pipeline(compute.pipeline, None);
@@ -6086,6 +6469,8 @@ mod tests {
             let nothing = Image { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() };
             let mut surface = Surface {
                 image: nothing,
+                multi: None,
+                twin_multi: None,
                 addr: 0,
                 width,
                 height,
@@ -6176,7 +6561,7 @@ mod tests {
     /// the generic pipelines made at the start are every one a draw can ask for while the blend state is dynamic
     #[test]
     fn the_generic_pipelines_made_at_the_start_are_all_a_draw_needs() {
-        let made: QuickSet<PipelineKey> = generic_keys(true).into_iter().collect();
+        let made: QuickSet<PipelineKey> = generic_keys(true, 1).into_iter().collect();
         let mut seed = 5u32;
         let mut random = move || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -6187,7 +6572,7 @@ mod tests {
             // is the draw lit
             fragment[26] &= 1;
             for vertex in [VertexStage::Placed, VertexStage::Interpreted] {
-                let key = PipelineKey { blend: None, logic_op: None, mask: 0xF, depth: random() & 1 != 0, vertex, fragment };
+                let key = PipelineKey { samples: 1, blend: None, logic_op: None, mask: 0xF, depth: random() & 1 != 0, vertex, fragment };
                 // like pipeline_for asks for it
                 assert!(made.contains(&PipelineKey { fragment: generic(&key.fragment), ..key }));
             }

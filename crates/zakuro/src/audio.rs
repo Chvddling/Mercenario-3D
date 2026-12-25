@@ -184,6 +184,8 @@ pub struct Audio {
     queue: Arc<Mutex<Queue>>,
     /// 0 to 1, applied as samples come in
     volume: std::cell::Cell<f32>,
+    /// the console's samples per output sample at the console's own pace
+    step: f64,
     stretch: std::cell::RefCell<Stretch>,
     _stream: cpal::Stream,
 }
@@ -196,10 +198,11 @@ impl Audio {
         let supported = device.default_output_config().map_err(|e| e.to_string())?;
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
+        let step = rate / config.sample_rate.0 as f64;
         let queue = Arc::new(Mutex::new(Queue {
             samples: VecDeque::new(),
             fraction: 0.0,
-            step: rate / config.sample_rate.0 as f64,
+            step,
             starved: true,
             last: [0.0; 2],
             underruns: 0,
@@ -213,7 +216,7 @@ impl Audio {
             other => return Err(format!("the output takes {other} samples, which Zakuro does not make")),
         }?;
         stream.play().map_err(|e| e.to_string())?;
-        Ok(Audio { queue, volume: std::cell::Cell::new(1.0), stretch: std::cell::RefCell::new(Stretch::new()), _stream: stream })
+        Ok(Audio { queue, volume: std::cell::Cell::new(1.0), step, stretch: std::cell::RefCell::new(Stretch::new()), _stream: stream })
     }
 
     /// how many times the sound ran dry since the last call
@@ -234,6 +237,13 @@ impl Audio {
             queue.clear();
         }
         self.stretch.borrow_mut().clear();
+    }
+
+    /// how fast the console runs next to a real one, its sound plays as much faster, so none piles up or runs out
+    pub fn set_pace(&self, pace: f64) {
+        if let Ok(mut queue) = self.queue.lock() {
+            queue.step = self.step * pace;
+        }
     }
 
     pub fn set_volume(&self, volume: f32) {

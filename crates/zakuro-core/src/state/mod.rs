@@ -249,7 +249,7 @@ impl System {
         }
         // what was about to be shown, and the pace of the in between pictures, start again
         self.showing = [None, None, None];
-        self.pacing = Pacing::default();
+        self.pacing = Pacing { every_refresh: self.pacing.every_refresh, ..Pacing::default() };
         self.prefetch_aborts.clear();
         self.undefined_seen.clear();
         Ok(())

@@ -63,6 +63,8 @@ pub struct Config {
     pub enhancements: std::collections::BTreeMap<u64, Vec<String>>,
     /// resolution multiplier for the host GPU
     pub resolution: u32,
+    /// samples a pixel the host GPU draws the screens w/, for smooth edges, 1 for none
+    pub anti_aliasing: u32,
     /// the Vulkan presenter's device, to draw on and show the screens straight from when it can
     pub device: Option<std::sync::Arc<zakuro_gpu::SharedDevice>>,
     /// console clock start in millis since 1900, host time when none, a fixed one makes runs repeat exactly
@@ -100,6 +102,7 @@ impl Default for Config {
             dlc: Vec::new(),
             enhancements: std::collections::BTreeMap::new(),
             resolution: 1,
+            anti_aliasing: 1,
             device: None,
             clock: None,
             interpolate: false,
@@ -139,6 +142,10 @@ struct Pacing {
     between: bool,
     /// refreshes that showed in between pictures so far
     shown: u64,
+    /// a title that draws one every refresh gets pictures in between too, the frontend shows both within the refresh
+    every_refresh: bool,
+    /// this refresh has both to show
+    halves: bool,
 }
 
 pub struct System {
@@ -988,11 +995,13 @@ impl System {
     /// while a title sets a new picture every other refresh, the GPU draws the in between one with each
     /// from the previous frame's draws and this one's (see zakuro_gpu's interpolation)
     /// it goes up at the refresh the title set its picture, the title's own at the next (a refresh late) so each gets one refresh
-    /// a title at full rate or slower shows its own right away and nothing gets drawn in between
+    /// a title at full rate or slower shows its own right away and nothing gets drawn in between,
+    /// unless asked for at full rate too (see interpolate_every_refresh)
     fn pace(&mut self) {
         let pacing = &mut self.pacing;
         pacing.refreshes += 1;
         pacing.between = false;
+        pacing.halves = false;
         let top = self.screen_ref(zakuro_common::Screen::Top, false);
         let pacing = &mut self.pacing;
         if top.is_none() || top == pacing.last {
@@ -1008,17 +1017,36 @@ impl System {
         let matches = self.gpu.frame_done();
         let pacing = &mut self.pacing;
         pacing.matches = matches;
-        pacing.between = gap == 2 && matches.is_some_and(|matches| matches.smooth());
+        let every = gap == 1 && pacing.every_refresh;
+        pacing.between = (gap == 2 || every) && matches.is_some_and(|matches| matches.smooth());
+        pacing.halves = every && pacing.between;
         pacing.shown += pacing.between as u64;
         // the next frame gets in betweens too while the title sticks to every other refresh
-        self.gpu.set_twins(gap == 2);
+        self.gpu.set_twins(gap == 2 || every);
     }
 
     /// draws an in between picture for every two of the title's from now on (when it draws every other refresh, see pace), or stops
     /// says whether it does, needs the host GPU showing the screens
     pub fn set_interpolation(&mut self, on: bool) -> bool {
-        self.pacing = Pacing::default();
+        self.pacing = Pacing { every_refresh: self.pacing.every_refresh, ..Pacing::default() };
         self.gpu.set_interpolation(on)
+    }
+
+    /// in between pictures for a title drawing one every refresh as well: twice as many as the console could show
+    /// the title runs as ever, a refresh then has two pictures (see shows_halves)
+    pub fn interpolate_every_refresh(&mut self, on: bool) {
+        self.pacing.every_refresh = on;
+    }
+
+    /// this refresh has two pictures, the in between one for its first half and the title's own, after show_own, for the second
+    pub fn shows_halves(&self) -> bool {
+        self.pacing.halves
+    }
+
+    /// the screens show the title's own picture, whether or not there's one in between
+    pub fn show_own(&mut self) {
+        self.pacing.between = false;
+        self.pacing.halves = false;
     }
 
     /// how the last frame's draws matched the one b4, for frame interpolation

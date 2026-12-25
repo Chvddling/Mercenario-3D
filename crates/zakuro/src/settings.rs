@@ -501,6 +501,7 @@ impl PadButtons {
 pub struct GameSettings {
     pub hardware_rasterizer: Option<bool>,
     pub resolution: Option<u32>,
+    pub anti_aliasing: Option<u32>,
     pub texture_packs: Option<bool>,
     pub frame_interpolation: Option<bool>,
     pub scale: Option<u32>,
@@ -535,6 +536,8 @@ pub struct Settings {
     pub hardware_rasterizer: bool,
     /// how many times the console's res the GPU draws the 3D at
     pub resolution: u32,
+    /// samples a pixel the GPU draws the screens w/, for smooth edges, 1 for none
+    pub anti_aliasing: u32,
     /// draw the texture packs put in games' mods folders
     pub texture_packs: bool,
     /// draw a picture in between each two of a game at 30 fps
@@ -601,6 +604,7 @@ impl Default for Settings {
             renderer: Renderer::Vulkan,
             hardware_rasterizer: true,
             resolution: 3,
+            anti_aliasing: 4,
             texture_packs: true,
             frame_interpolation: false,
             recompiled: true,
@@ -650,6 +654,7 @@ impl GameSettings {
     fn over(&self, settings: &mut Settings) {
         settings.hardware_rasterizer = self.hardware_rasterizer.unwrap_or(settings.hardware_rasterizer);
         settings.resolution = self.resolution.unwrap_or(settings.resolution);
+        settings.anti_aliasing = self.anti_aliasing.unwrap_or(settings.anti_aliasing);
         settings.texture_packs = self.texture_packs.unwrap_or(settings.texture_packs);
         settings.frame_interpolation = self.frame_interpolation.unwrap_or(settings.frame_interpolation);
         settings.scale = self.scale.unwrap_or(settings.scale);

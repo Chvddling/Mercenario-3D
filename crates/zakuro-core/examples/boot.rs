@@ -36,6 +36,8 @@ fn main() {
         hardware_renderer: std::env::var("ZAKURO_RASTERIZER").is_ok_and(|v| v == "hardware"),
         // ZAKURO_RESOLUTION=3 draws at 3x the console's resolution
         resolution: std::env::var("ZAKURO_RESOLUTION").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
+        // ZAKURO_AA=4 draws the screens w/ 4 samples a pixel
+        anti_aliasing: std::env::var("ZAKURO_AA").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
         // ZAKURO_UPDATE=file.cia runs the title w/ its update, ZAKURO_DLC=`a.cia:b.cia` w/ its DLC
         update: std::env::var_os("ZAKURO_UPDATE").map(Into::into),
         dlc: std::env::var_os("ZAKURO_DLC").map(|paths| std::env::split_paths(&paths).collect()).unwrap_or_default(),
@@ -45,8 +47,9 @@ fn main() {
         // ZAKURO_CLOCK=millis since 1900 starts the clock there so runs repeat exactly
         clock: std::env::var("ZAKURO_CLOCK").ok().and_then(|v| v.parse().ok()),
         // ZAKURO_PRESENT=direct draws on a device of the kind a Vulkan presenter shares, showing the screens straight from the GPU
-        // ZAKURO_INTERPOLATE=1 draws the in between pictures (needs ZAKURO_PRESENT=direct) and saves them w/ the screens
-        interpolate: std::env::var("ZAKURO_INTERPOLATE").is_ok_and(|v| v == "1"),
+        // ZAKURO_INTERPOLATE=1 draws the in between pictures (needs ZAKURO_PRESENT=direct) and saves them w/ the screens,
+        // 2 for a title drawing every refresh too
+        interpolate: std::env::var("ZAKURO_INTERPOLATE").is_ok_and(|v| v == "1" || v == "2"),
         skip_idle_loops: std::env::var("ZAKURO_IDLE").map_or(true, |v| v != "0"),
         // ZAKURO_3D=0.5 is the 3D slider position, the right eye's picture gets saved w/ the screens when the game draws one
         slider_3d: std::env::var("ZAKURO_3D").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
@@ -150,6 +153,7 @@ fn main() {
 
     // headless runs never press a button otherwise
     // so a title parked on an intro or "press start" screen (most titles, most of the time) sits there the whole run
+    system.interpolate_every_refresh(std::env::var("ZAKURO_INTERPOLATE").is_ok_and(|v| v == "2"));
     let mash_buttons = std::env::var("ZAKURO_MASH_BUTTONS").is_ok();
     // mash up to a frame then follow ZAKURO_INPUT from there, to blitz thru the screens b4 one and act on it
     // ZAKURO_MASH_UNTIL=4400 w/ ZAKURO_MASH_BUTTONS

@@ -143,6 +143,10 @@ pub fn run_with(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>) {
         focused: true,
         cursor_locked: false,
         next_shown: Instant::now(),
+        shown_rate: 0.0,
+        whole_pace: false,
+        interpolating: (false, false),
+        lead: Duration::ZERO,
         stop: false,
         camera: None,
         microphone: None,
@@ -295,7 +299,7 @@ fn paint_test_pattern(config: Config) -> System {
 
     let mut system = System::new(config);
     if system.config.hardware_renderer {
-        match system.gpu.enable_hardware_renderer(system.config.resolution, system.config.device.clone(), None) {
+        match system.gpu.enable_hardware_renderer(system.config.resolution, system.config.anti_aliasing, system.config.device.clone(), None) {
             Ok(name) => log::info!("the 3D draws on {name}"),
             Err(error) => log::warn!("the 3D can't draw on the GPU, {error}"),
         }
@@ -484,6 +488,14 @@ struct App {
     fast_forwarding: bool,
     /// when fast forward shows its next frame, on a grid at the console's frame rate
     next_shown: Instant,
+    /// pictures shown a second, lately
+    shown_rate: f32,
+    /// the sound and the frames go at Mercenaries 3D's whole 60 a second
+    whole_pace: bool,
+    /// what the game was last told of pictures in between: for one it draws every refresh, and at all
+    interpolating: (bool, bool),
+    /// how far into a frame its first picture shows, see present_halves
+    lead: Duration,
     stop: bool,
     /// what the running game's cameras were given to see, to give them another only when the settings change it
     camera: Option<(CameraSource, Option<PathBuf>)>,
@@ -539,6 +551,8 @@ impl std::fmt::Display for Times {
 /// one 3DS frame, about 16.71 ms
 const FRAME_TIME: Duration =
     Duration::from_nanos(zakuro_core::CYCLES_PER_FRAME * 1_000_000_000 / zakuro_core::kernel::thread::CPU_CLOCK_HZ);
+/// a whole 60th of a second, what Mercenaries 3D's frames take, see App::frame_time
+const WHOLE_FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
 /// how far behind the schedule may fall b4 it starts over instead of running fast to catch up, after a pause say
 const CATCH_UP_LIMIT: Duration = Duration::from_millis(200);
 /// frames that may go unshown in a row while catching up
@@ -709,6 +723,7 @@ impl App {
                 .filter_map(|(id, names)| Some((u64::from_str_radix(id, 16).ok()?, names.clone())))
                 .collect(),
             resolution: settings.resolution,
+            anti_aliasing: settings.anti_aliasing,
             device: self.backend.as_ref().and_then(Backend::shared_device),
             username: self.nickname(),
             console_id: settings.console_id,
@@ -840,6 +855,8 @@ impl App {
         }
         let mercs = game.system.title.as_ref().is_some_and(|title| title.program_id() == mercs3d::TITLE_ID);
         self.mercs = mercs.then(|| mercs3d::Mercs::new(settings::config_dir(), self.data_dir.clone()));
+        // a game starts w/o the pictures in between of this, sync_pace turns them on
+        self.interpolating = (false, false);
         self.game = Some(game);
         // the new game's cameras see what the settings say, and it plays in the room the player's in
         self.camera = None;
@@ -1083,10 +1100,6 @@ impl App {
         self.settings.save();
         self.active = self.settings.for_game(self.program_id());
         if let Some(game) = &mut self.game {
-            if game.system.gpu.interpolates() != self.active.frame_interpolation {
-                let on = game.system.set_interpolation(self.active.frame_interpolation);
-                log::info!("frame interpolation {}", if on { "on" } else { "off" });
-            }
             // games read the 3D slider every frame
             let slider = self.active.slider_3d();
             if game.system.config.slider_3d != slider {
@@ -1467,11 +1480,66 @@ impl App {
         }
     }
 
+    /// how long a frame of the console's takes: a whole 60th of a second for Mercenaries 3D, which the console shows 59.83
+    /// times a second. the console itself stays as it is, so replays play the same either way; the whole of it, sound
+    /// included, runs that 0.3% faster
+    fn frame_time(&self) -> Duration {
+        if self.mercs.is_some() { WHOLE_FRAME_TIME } else { FRAME_TIME }
+    }
+
+    /// has the sound keep the console's pace, and Mercenaries 3D draw in between when it's to show 120
+    fn sync_pace(&mut self) {
+        let whole = self.mercs.is_some();
+        if whole != self.whole_pace {
+            self.whole_pace = whole;
+            if let Some(audio) = &self.audio {
+                audio.set_pace(FRAME_TIME.as_secs_f64() / self.frame_time().as_secs_f64());
+            }
+        }
+        // a display that a present waits for, slower than that, would hold the game back
+        let slow = self.backend.as_ref().is_some_and(Backend::waits_for_display)
+            && self.window.as_ref().and_then(|window| window.current_monitor()?.refresh_rate_millihertz()).is_some_and(|rate| rate < 110_000);
+        let smooth = !slow && self.mercs.as_ref().is_some_and(mercs3d::Mercs::smooth);
+        let interpolate = smooth || self.active.frame_interpolation;
+        let Some(game) = &mut self.game else { return };
+        if (smooth, interpolate) != self.interpolating {
+            self.interpolating = (smooth, interpolate);
+            game.system.interpolate_every_refresh(smooth);
+            let on = game.system.set_interpolation(interpolate);
+            if interpolate || on {
+                log::info!("frame interpolation {}{}", if on { "on" } else { "not possible" }, if smooth { ", 120 pictures a second" } else { "" });
+            }
+        }
+    }
+
+    /// shows the picture in between, then half a frame later the game's own
+    /// both at the same time into every frame however long the game took to run it, or they'd come unevenly
+    fn present_halves(&mut self, event_loop: &ActiveEventLoop, frame_start: Instant, frame_time: Duration) {
+        let wait = |until: Instant| {
+            let now = Instant::now();
+            if now < until {
+                std::thread::sleep(until - now);
+            }
+        };
+        // where the slowest frames lately were done, easing back to earlier
+        let done = Instant::now().saturating_duration_since(frame_start);
+        self.lead = done.max(self.lead.mul_f32(0.995)).min(frame_time.mul_f32(0.4));
+        wait(frame_start + self.lead);
+        self.present(event_loop);
+        self.shown += 1;
+        wait(frame_start + self.lead + frame_time / 2);
+        if let Some(game) = &mut self.game {
+            game.system.show_own();
+        }
+        self.present(event_loop);
+    }
+
     fn step(&mut self, event_loop: &ActiveEventLoop) {
         if self.stop {
             event_loop.exit();
             return;
         }
+        let frame_time = self.frame_time();
         let now = Instant::now();
         if now > self.next_frame + CATCH_UP_LIMIT {
             self.next_frame = now;
@@ -1490,6 +1558,7 @@ impl App {
         // a game waiting on its keyboard waits for the user, not running
         let typing = self.game.as_ref().is_some_and(|game| game.system.keyboard_request().is_some());
         // the starting point question holds the game, the controller answers it
+        self.sync_pace();
         let asking = self.mercs.as_ref().is_some_and(mercs3d::Mercs::holding);
         if asking {
             let buttons = self.gamepads.apply(self.keyboard.state()).buttons;
@@ -1542,11 +1611,11 @@ impl App {
         }
 
         let last_frame = self.next_frame;
-        self.next_frame += FRAME_TIME;
+        self.next_frame += frame_time;
         if fast {
             self.next_frame = match self.options.fast_forward.filter(|_| !skipping) {
                 // n frames in one frame's time, never more than a frame behind
-                Some(times) => (self.next_frame - FRAME_TIME + FRAME_TIME / times).max(Instant::now() - FRAME_TIME),
+                Some(times) => (self.next_frame - frame_time + frame_time / times).max(Instant::now() - frame_time),
                 // nothing to wait for
                 None => Instant::now(),
             };
@@ -1556,9 +1625,9 @@ impl App {
                 self.next_frame = Instant::now();
             } else if speed > 1.0 {
                 // n frames in one frame's time, never more than a frame behind
-                self.next_frame = (last_frame + FRAME_TIME.div_f32(speed)).max(Instant::now() - FRAME_TIME);
+                self.next_frame = (last_frame + frame_time.div_f32(speed)).max(Instant::now() - frame_time);
             } else if speed < 1.0 {
-                self.next_frame += FRAME_TIME.mul_f32(1.0 / speed - 1.0);
+                self.next_frame += frame_time.mul_f32(1.0 / speed - 1.0);
             }
         }
         // behind the schedule, showing the frame would wait on the display, so it goes unshown, a few at most
@@ -1573,9 +1642,18 @@ impl App {
             self.skipped = 0;
             let start = Instant::now();
             self.sync_layout();
-            self.present(event_loop);
+            // two pictures this frame, half a frame apart
+            let halves = self.game.as_ref().is_some_and(|game| game.system.shows_halves());
+            if halves && playing && !fast && speed == 1.0 && !behind {
+                self.present_halves(event_loop, last_frame, frame_time);
+            } else {
+                if let (true, Some(game)) = (halves, &mut self.game) {
+                    game.system.show_own();
+                }
+                self.present(event_loop);
+            }
             // the next one a frame later, or right away after falling behind, at the console's rate on average
-            self.next_shown = (self.next_shown + FRAME_TIME).max(Instant::now() - FRAME_TIME);
+            self.next_shown = (self.next_shown + frame_time).max(Instant::now() - frame_time);
             self.spent.showing.add(start.elapsed());
             self.shown += 1;
         }
@@ -1583,6 +1661,7 @@ impl App {
         if self.last_title_update.elapsed() >= Duration::from_millis(500) {
             let shown = self.shown as f32 / self.last_title_update.elapsed().as_secs_f32();
             self.shown = 0;
+            self.shown_rate = shown;
             self.last_title_update = Instant::now();
             if let Some(game) = &self.game {
                 let Spent { emulating, showing } = std::mem::take(&mut self.spent);
@@ -1952,7 +2031,7 @@ impl App {
         });
         let corner = self.overlay_corner.clone().filter(|_| game.is_some());
         let paused = self.paused;
-        let mercs_fps = self.game.as_ref().map_or(0.0, |game| game.fps);
+        let mercs_fps = self.shown_rate;
         let (mercs, mut mercs_system) = (&mut self.mercs, self.game.as_mut().map(|game| &mut game.system));
         let mut mercs_requests = Vec::new();
         let (menus, library, settings, jobs, waiting) = (&mut self.menus, &self.library, &mut self.settings, &self.jobs, &self.waiting);
