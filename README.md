@@ -39,3 +39,6 @@ Multiplayer has not been tested
   - Replays
   - A Developing API for leaderboards.
   
+<img width="1683" height="942" alt="Screenshot 2026-12-26 173336" src="https://github.com/user-attachments/assets/e8c4177d-21b2-4c39-8da5-85d9e1f340c3" />
+<img width="1700" height="944" alt="Screenshot 2026-12-26 173237" src="https://github.com/user-attachments/assets/77a055ff-f8b1-4c42-9b85-9165c87e6c7c" />
+<img width="1695" height="945" alt="Screenshot 2026-12-26 173408" src="https://github.com/user-attachments/assets/ba09f301-6ecd-4f43-8604-a9ee53dab71b" />
