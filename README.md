@@ -4,6 +4,14 @@
 Multiplayer has not been tested
 
 
+# Required ROM
+**Resident Evil: The Mercenaries 3D (USA) (En,Fr) (Rev 1)**, title ID `0004000000035900`
+
+  - Other regions and revisions are not supported, the features are made for this exact version.
+  - It has to be decrypted. `.3ds`, `.cci`, `.cxi` and `.cia` files work.
+  - The game is not included, you need to dump it from your own copy.
+
+
 # Features:
  ## Graphical and ui
   - Native 60 fps
